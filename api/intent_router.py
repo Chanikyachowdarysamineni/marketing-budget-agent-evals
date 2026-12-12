@@ -216,6 +216,8 @@ def resolve_campaign_from_prompt(prompt: str, current_campaign_id: str | None = 
             if "guardrail_breach" in sc_set:
                 score += 5
                 reasons.append("guardrail breach scenario")
+                if "immature_market" in sc_set:
+                    score += 1
             if "return" in prompt_low and c["guardrail_metric"] == "return_rate":
                 score += 3
                 reasons.append("return_rate guardrail")

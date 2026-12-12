@@ -248,3 +248,57 @@ def test_frontend_has_no_select_dropdowns() -> None:
     for jsx_file in frontend_src.rglob("*.jsx"):
         content = jsx_file.read_text(encoding="utf-8")
         assert "<select" not in content.lower(), f"Unexpected <select> found in {jsx_file}"
+
+
+def test_three_step_auto_switching_command_flow() -> None:
+    # Step 1: Entity switch by scenario (from fresh chat)
+    s1 = client.post(
+        "/api/command/stream?provider=fallback",
+        headers=UI_HDR,
+        json={"prompt": "Audit the e-commerce campaign with a return-rate spike", "current_campaign_id": None},
+    )
+    assert s1.status_code == 200
+    ev1 = _parse_sse(s1.text)
+    sw1 = ev1[0][1]
+    cid1 = sw1["campaign_id"]
+    assert sw1["industry"] == "ecommerce"
+    assert sw1["switched"] is True
+    fp1 = next(p["final_plan"] for n, p in ev1 if n == "final_plan")
+    assert fp1["unallocated_budget"] > 0
+
+    # Step 2: Follow-up within active context stays on same campaign and updates allocation split
+    s2 = client.post(
+        "/api/command/stream?provider=fallback",
+        headers=UI_HDR,
+        json={
+            "prompt": "What if the lagging market matures at a $21 CPA?",
+            "current_campaign_id": cid1,
+            "current_plan": fp1,
+        },
+    )
+    assert s2.status_code == 200
+    ev2 = _parse_sse(s2.text)
+    sw2 = ev2[0][1]
+    assert sw2["campaign_id"] == cid1
+    assert sw2["switched"] is False
+    cr2 = next(p for n, p in ev2 if n == "chat_reply")
+    assert cr2["updated_plan"] is not None
+    assert cr2["updated_plan"]["unallocated_budget"] == 0.0
+    assert len(cr2["updated_plan"]["allocations"]) > len(fp1["allocations"])
+
+    # Step 3: Context switch by ID to CAMP_015
+    s3 = client.post(
+        "/api/command/stream?provider=fallback",
+        headers=UI_HDR,
+        json={
+            "prompt": "Now review CAMP_015",
+            "current_campaign_id": cid1,
+            "current_plan": cr2["updated_plan"],
+        },
+    )
+    assert s3.status_code == 200
+    ev3 = _parse_sse(s3.text)
+    sw3 = ev3[0][1]
+    assert sw3["campaign_id"] == "CAMP_015"
+    assert sw3["switched"] is True
+    assert any(n == "final_plan" for n, _ in ev3)

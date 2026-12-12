@@ -182,6 +182,8 @@ export default function App() {
               if (parsed.history?.runs) {
                 setRuns(parsed.history.runs);
               }
+            } else {
+              setSwitchNotice(null);
             }
             if (parsed.intent_type === "run_new") {
               setActivePlan(null);
