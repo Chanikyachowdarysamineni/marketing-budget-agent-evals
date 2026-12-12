@@ -6,15 +6,17 @@ import argparse
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 
-from agent.prompts import SYSTEM_PROMPT
+from agent.prompts import AUDITOR_SYSTEM_PROMPT, SYSTEM_PROMPT
 from agent.schemas import (
     AgentTrajectory,
     AllocationItem,
+    AuditorCritique,
     CampaignDecisionPlan,
     CreativeRecommendation,
     NextTest,
@@ -52,8 +54,106 @@ def _select_provider(requested: str) -> str:
     return "fallback"
 
 
+def _audit_plan_deterministic(
+    plan: CampaignDecisionPlan,
+    brief: dict[str, Any],
+    perf_rows: list[dict[str, Any]],
+    sim_result: dict[str, Any],
+) -> AuditorCritique:
+    """Risk & Guardrail Auditor evaluating math, guardrails, saturation, confidence, and triggers."""
+    violations: list[str] = []
+    adjustments: list[str] = []
+    total_budget = float(brief["total_budget"])
+
+    if not sim_result["is_valid"]:
+        violations.extend(sim_result["errors"])
+        adjustments.append("Remove guardrail-breaching allocations and reconcile total spend within budget.")
+
+    alloc_sum = round(sum(a.amount for a in plan.allocations), 2)
+    if abs((alloc_sum + plan.unallocated_budget) - total_budget) > 0.01:
+        violations.append(
+            f"Budget mismatch: alloc=${alloc_sum:.2f} + unalloc=${plan.unallocated_budget:.2f} != ${total_budget:.2f}."
+        )
+        adjustments.append("Adjust allocations or unallocated_budget so sum equals total_budget.")
+
+    immature_markets = {r["market"] for r in perf_rows if not r["is_mature"]}
+    if immature_markets:
+        immature_spend = sum(a.amount for a in plan.allocations if a.market in immature_markets)
+        if immature_spend > 0:
+            violations.append(f"Allocated ${immature_spend:.2f} directly to immature market(s) {sorted(immature_markets)}.")
+            adjustments.append("Move immature market spend into unallocated_budget reserve.")
+        if plan.unallocated_budget < 0.10 * total_budget:
+            violations.append("Insufficient attribution-lag reserve (<10% of total_budget) for immature market(s).")
+            adjustments.append("Hold at least 20-25% of total_budget in unallocated_budget.")
+
+    valid_mature_ads = {
+        r["ad_id"]
+        for r in perf_rows
+        if r["is_mature"]
+        and r["guardrail_compliant"]
+        and r["primary_kpi_value"] is not None
+        and r["primary_kpi_value"] <= float(brief["primary_target"]) * 1.05
+    }
+    ad_spend_totals: dict[str, float] = {}
+    for a in plan.allocations:
+        ad_spend_totals[a.ad_id] = ad_spend_totals.get(a.ad_id, 0.0) + a.amount
+
+    if len(valid_mature_ads) >= 2 and sim_result.get("saturation_warning"):
+        for ad_id, ad_amt in ad_spend_totals.items():
+            if total_budget > 0 and ad_amt > 0.80 * total_budget:
+                violations.append(
+                    f"Concentration & saturation risk: {ad_id} receives ${ad_amt:,.2f} "
+                    f"({ad_amt / total_budget:.1%} > 80%) while triggering diminishing-returns saturation."
+                )
+                adjustments.append(
+                    f"Diversify across >=2 valid ads ({sorted(valid_mature_ads)}) so no single ad exceeds 80% of budget."
+                )
+
+    has_non_low = any(
+        r["confidence_tier"] in ("MEDIUM", "HIGH")
+        for r in perf_rows
+        if r["ad_id"] in valid_mature_ads
+    )
+    if has_non_low:
+        for item in sim_result.get("line_items", []):
+            if item["confidence_tier"] == "LOW" and total_budget > 0 and item["allocated_spend"] > 0.20 * total_budget:
+                violations.append(
+                    f"Over-allocated ${item['allocated_spend']:.2f} to LOW-confidence segment "
+                    f"{item['ad_id']}/{item['version_id']}/{item['market']}."
+                )
+                adjustments.append("Cap LOW-confidence segment spend at <= 15% of total_budget.")
+
+    if not plan.plan_change_triggers:
+        violations.append("Missing quantitative plan_change_triggers.")
+        adjustments.append("Add quantitative CPA, guardrail, and attribution-lag triggers.")
+
+    return AuditorCritique(
+        approved=len(violations) == 0,
+        violations=violations,
+        required_adjustments=adjustments,
+    )
+
+
+def _log_critic_loop(
+    campaign_id: str,
+    draft_plan: CampaignDecisionPlan,
+    critique: AuditorCritique,
+    final_plan: CampaignDecisionPlan,
+    revision_count: int,
+) -> None:
+    draft_alloc = sum(a.amount for a in draft_plan.allocations)
+    final_alloc = sum(a.amount for a in final_plan.allocations)
+    status = "APPROVED" if critique.approved else f"REVISED ({revision_count}x)"
+    print(
+        f"[{campaign_id}] [Media Buyer Draft: ${draft_alloc:,.0f} across {len(draft_plan.allocations)} slices] -> "
+        f"[Guardrail Auditor Critique: {status}] -> "
+        f"[Final Plan: ${final_alloc:,.0f} allocated / ${final_plan.unallocated_budget:,.0f} reserve]",
+        file=sys.stderr,
+    )
+
+
 def _run_openai_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
-    """Execute tool-augmented ReAct loop via OpenAI Chat Completions."""
+    """Execute Propose -> Critique -> Finalize loop via OpenAI Chat Completions."""
     from openai import OpenAI
 
     client = OpenAI()
@@ -70,55 +170,95 @@ def _run_openai_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
     ]
     tool_calls_log: list[ToolCallRecord] = []
 
-    for step in range(1, max_steps + 1):
-        response = client.chat.completions.create(
+    def _next_plan() -> CampaignDecisionPlan:
+        for step in range(len(tool_calls_log) + 1, len(tool_calls_log) + max_steps + 1):
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=OPENAI_TOOLS,
+                tool_choice="auto",
+                temperature=0.0,
+            )
+            msg = response.choices[0].message
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
+            if msg.tool_calls:
+                assistant_msg["tool_calls"] = [tc.model_dump() for tc in msg.tool_calls]
+                messages.append(assistant_msg)
+                for tc in msg.tool_calls:
+                    args = json.loads(tc.function.arguments or "{}")
+                    output = execute_tool(tc.function.name, args)
+                    tool_calls_log.append(
+                        ToolCallRecord(step=step, tool_name=tc.function.name, arguments=args, output=output)
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(output)})
+                continue
+            messages.append(assistant_msg)
+            return CampaignDecisionPlan.model_validate(_extract_json_block(msg.content or "{}"))
+        raise RuntimeError(f"OpenAI agent exceeded {max_steps} steps without a final plan for {campaign_id}.")
+
+    draft_plan = _next_plan()
+    current_plan = draft_plan
+    auditor_history: list[AuditorCritique] = []
+    revision_count = 0
+
+    for round_idx in range(3):
+        sim_payload = [
+            {"ad_id": a.ad_id, "version_id": a.version_id, "market": a.market, "allocated_spend": a.amount}
+            for a in current_plan.allocations
+        ]
+        sim_out = execute_tool("validate_and_simulate_plan", {"campaign_id": campaign_id, "allocations": sim_payload})
+        auditor_resp = client.chat.completions.create(
             model=model,
-            messages=messages,
-            tools=OPENAI_TOOLS,
-            tool_choice="auto",
+            messages=[
+                {"role": "system", "content": AUDITOR_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "tool_outputs": [tc.model_dump() for tc in tool_calls_log],
+                            "simulation": sim_out,
+                            "draft_plan": current_plan.model_dump(),
+                        }
+                    ),
+                },
+            ],
             temperature=0.0,
         )
-        msg = response.choices[0].message
-        assistant_msg: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
-        if msg.tool_calls:
-            assistant_msg["tool_calls"] = [tc.model_dump() for tc in msg.tool_calls]
-            messages.append(assistant_msg)
-            for tc in msg.tool_calls:
-                args = json.loads(tc.function.arguments or "{}")
-                output = execute_tool(tc.function.name, args)
-                tool_calls_log.append(
-                    ToolCallRecord(
-                        step=step,
-                        tool_name=tc.function.name,
-                        arguments=args,
-                        output=output,
-                    )
-                )
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": json.dumps(output),
-                    }
-                )
-            continue
-
-        messages.append(assistant_msg)
-        plan = CampaignDecisionPlan.model_validate(_extract_json_block(msg.content or "{}"))
-        return AgentTrajectory(
-            campaign_id=campaign_id,
-            provider="openai",
-            model=model,
-            tool_calls=tool_calls_log,
-            final_plan=plan,
-            raw_messages=messages,
+        critique = AuditorCritique.model_validate(_extract_json_block(auditor_resp.choices[0].message.content or "{}"))
+        auditor_history.append(critique)
+        if critique.approved or round_idx == 2:
+            break
+        revision_count += 1
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"Guardrail Auditor rejected your draft plan with violations: {critique.violations}. "
+                    f"Required adjustments: {critique.required_adjustments}. "
+                    "Revise allocations, re-run validate_and_simulate_plan, and return updated CampaignDecisionPlan JSON."
+                ),
+            }
         )
+        current_plan = _next_plan()
 
-    raise RuntimeError(f"OpenAI agent exceeded {max_steps} steps without a final plan for {campaign_id}.")
+    final_critique = auditor_history[-1]
+    _log_critic_loop(campaign_id, draft_plan, final_critique, current_plan, revision_count)
+    return AgentTrajectory(
+        campaign_id=campaign_id,
+        provider="openai",
+        model=model,
+        tool_calls=tool_calls_log,
+        draft_plan=draft_plan,
+        auditor_critique=final_critique,
+        auditor_history=auditor_history,
+        revision_count=revision_count,
+        final_plan=current_plan,
+        raw_messages=messages,
+    )
 
 
 def _run_anthropic_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
-    """Execute tool-augmented ReAct loop via Anthropic Messages API."""
+    """Execute Propose -> Critique -> Finalize loop via Anthropic Messages API."""
     from anthropic import Anthropic
 
     client = Anthropic()
@@ -142,54 +282,95 @@ def _run_anthropic_react(campaign_id: str, max_steps: int = 8) -> AgentTrajector
     ]
     tool_calls_log: list[ToolCallRecord] = []
 
-    for step in range(1, max_steps + 1):
-        response = client.messages.create(
+    def _next_plan() -> CampaignDecisionPlan:
+        for step in range(len(tool_calls_log) + 1, len(tool_calls_log) + max_steps + 1):
+            response = client.messages.create(
+                model=model,
+                system=SYSTEM_PROMPT,
+                messages=messages,
+                tools=anthropic_tools,
+                max_tokens=2048,
+                temperature=0.0,
+            )
+            content_blocks = [b.model_dump() for b in response.content]
+            messages.append({"role": "assistant", "content": content_blocks})
+            tool_uses = [b for b in response.content if b.type == "tool_use"]
+            if tool_uses:
+                tool_results = []
+                for tu in tool_uses:
+                    args = dict(tu.input)
+                    output = execute_tool(tu.name, args)
+                    tool_calls_log.append(
+                        ToolCallRecord(step=step, tool_name=tu.name, arguments=args, output=output)
+                    )
+                    tool_results.append({"type": "tool_result", "tool_use_id": tu.id, "content": json.dumps(output)})
+                messages.append({"role": "user", "content": tool_results})
+                continue
+            text_parts = [b.text for b in response.content if b.type == "text"]
+            return CampaignDecisionPlan.model_validate(_extract_json_block("\n".join(text_parts)))
+        raise RuntimeError(f"Anthropic agent exceeded {max_steps} steps without a final plan for {campaign_id}.")
+
+    draft_plan = _next_plan()
+    current_plan = draft_plan
+    auditor_history: list[AuditorCritique] = []
+    revision_count = 0
+
+    for round_idx in range(3):
+        sim_payload = [
+            {"ad_id": a.ad_id, "version_id": a.version_id, "market": a.market, "allocated_spend": a.amount}
+            for a in current_plan.allocations
+        ]
+        sim_out = execute_tool("validate_and_simulate_plan", {"campaign_id": campaign_id, "allocations": sim_payload})
+        auditor_resp = client.messages.create(
             model=model,
-            system=SYSTEM_PROMPT,
-            messages=messages,
-            tools=anthropic_tools,
-            max_tokens=2048,
+            system=AUDITOR_SYSTEM_PROMPT,
+            messages=[
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "tool_outputs": [tc.model_dump() for tc in tool_calls_log],
+                            "simulation": sim_out,
+                            "draft_plan": current_plan.model_dump(),
+                        }
+                    ),
+                }
+            ],
+            max_tokens=1024,
             temperature=0.0,
         )
-        content_blocks = [b.model_dump() for b in response.content]
-        messages.append({"role": "assistant", "content": content_blocks})
-
-        tool_uses = [b for b in response.content if b.type == "tool_use"]
-        if tool_uses:
-            tool_results = []
-            for tu in tool_uses:
-                args = dict(tu.input)
-                output = execute_tool(tu.name, args)
-                tool_calls_log.append(
-                    ToolCallRecord(
-                        step=step,
-                        tool_name=tu.name,
-                        arguments=args,
-                        output=output,
-                    )
-                )
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": tu.id,
-                        "content": json.dumps(output),
-                    }
-                )
-            messages.append({"role": "user", "content": tool_results})
-            continue
-
-        text_parts = [b.text for b in response.content if b.type == "text"]
-        plan = CampaignDecisionPlan.model_validate(_extract_json_block("\n".join(text_parts)))
-        return AgentTrajectory(
-            campaign_id=campaign_id,
-            provider="anthropic",
-            model=model,
-            tool_calls=tool_calls_log,
-            final_plan=plan,
-            raw_messages=messages,
+        crit_text = "\n".join(b.text for b in auditor_resp.content if b.type == "text")
+        critique = AuditorCritique.model_validate(_extract_json_block(crit_text))
+        auditor_history.append(critique)
+        if critique.approved or round_idx == 2:
+            break
+        revision_count += 1
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"Guardrail Auditor rejected your draft plan with violations: {critique.violations}. "
+                    f"Required adjustments: {critique.required_adjustments}. "
+                    "Revise allocations, re-run validate_and_simulate_plan, and return updated CampaignDecisionPlan JSON."
+                ),
+            }
         )
+        current_plan = _next_plan()
 
-    raise RuntimeError(f"Anthropic agent exceeded {max_steps} steps without a final plan for {campaign_id}.")
+    final_critique = auditor_history[-1]
+    _log_critic_loop(campaign_id, draft_plan, final_critique, current_plan, revision_count)
+    return AgentTrajectory(
+        campaign_id=campaign_id,
+        provider="anthropic",
+        model=model,
+        tool_calls=tool_calls_log,
+        draft_plan=draft_plan,
+        auditor_critique=final_critique,
+        auditor_history=auditor_history,
+        revision_count=revision_count,
+        final_plan=current_plan,
+        raw_messages=messages,
+    )
 
 
 def _build_grounded_creative_recommendations(
@@ -289,8 +470,108 @@ def _build_grounded_creative_recommendations(
     return recs[:3]
 
 
+def _build_diversified_slices(
+    eligible: list[dict[str, Any]],
+    deployable: float,
+    total_budget: float,
+    brief: dict[str, Any],
+    diversify_ads: bool,
+) -> tuple[list[dict[str, Any]], list[AllocationItem]]:
+    """Allocate deployable budget across eligible slices with optional ad-saturation diversification."""
+    lag_days = int(brief["attribution_lag_days"])
+    primary_target = float(brief["primary_target"])
+    guardrail_limit = float(brief["guardrail_limit"])
+
+    ranked_all = sorted(eligible, key=lambda r: r["primary_kpi_value"])
+    if diversify_ads:
+        # Ensure at least one slice per distinct valid ad_id, capping any single ad_id at <= 70% of total_budget.
+        selected: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str, str]] = set()
+        distinct_ads = []
+        for r in ranked_all:
+            if r["ad_id"] not in distinct_ads:
+                distinct_ads.append(r["ad_id"])
+                k = (r["ad_id"], r["version_id"], r["market"])
+                seen_keys.add(k)
+                selected.append(r)
+        for r in ranked_all:
+            if len(selected) >= 5:
+                break
+            k = (r["ad_id"], r["version_id"], r["market"])
+            if k not in seen_keys:
+                seen_keys.add(k)
+                selected.append(r)
+    else:
+        selected = ranked_all[:4]
+
+    # Weight inversely by CPA, penalizing LOW confidence segments when diversifying
+    raw_weights = []
+    for r in selected:
+        w = 1.0 / max(r["primary_kpi_value"], 0.01)
+        if diversify_ads and r.get("confidence_tier") == "LOW":
+            w *= 0.35
+        raw_weights.append(w)
+    weight_sum = sum(raw_weights)
+    amounts = [round(deployable * (w / weight_sum), 2) for w in raw_weights]
+
+    if diversify_ads and len({r["ad_id"] for r in selected}) >= 2:
+        max_per_ad = round(0.70 * total_budget, 2)
+        ad_totals: dict[str, float] = {}
+        for r, amt in zip(selected, amounts):
+            ad_totals[r["ad_id"]] = ad_totals.get(r["ad_id"], 0.0) + amt
+
+        excess = 0.0
+        for ad_id, ad_tot in ad_totals.items():
+            if ad_tot > max_per_ad:
+                scale = max_per_ad / ad_tot
+                for i, r in enumerate(selected):
+                    if r["ad_id"] == ad_id:
+                        new_amt = round(amounts[i] * scale, 2)
+                        excess += amounts[i] - new_amt
+                        amounts[i] = new_amt
+
+        if excess > 0:
+            other_indices = [i for i, r in enumerate(selected) if ad_totals[r["ad_id"]] <= max_per_ad]
+            if other_indices:
+                other_w = sum(raw_weights[i] for i in other_indices)
+                for i in other_indices:
+                    amounts[i] = round(amounts[i] + excess * (raw_weights[i] / other_w), 2)
+
+    # Reconcile rounding to exact deployable sum
+    if amounts:
+        amounts[-1] = round(amounts[-1] + (deployable - sum(amounts)), 2)
+
+    payload: list[dict[str, Any]] = []
+    items: list[AllocationItem] = []
+    for row, amount in zip(selected, amounts):
+        if amount <= 0:
+            continue
+        payload.append(
+            {
+                "ad_id": row["ad_id"],
+                "version_id": row["version_id"],
+                "market": row["market"],
+                "allocated_spend": amount,
+            }
+        )
+        items.append(
+            AllocationItem(
+                ad_id=row["ad_id"],
+                version_id=row["version_id"],
+                market=row["market"],
+                amount=amount,
+                rationale=(
+                    f"Mature {row['confidence_tier']}-confidence segment ({row['max_days_since_launch']}d >= {lag_days}d lag) "
+                    f"with {brief['primary_kpi']} ${row['primary_kpi_value']:.2f} (target <= ${primary_target:.2f}) "
+                    f"and {brief['guardrail_metric']} {row['guardrail_rate']:.2%} (limit <= {guardrail_limit:.2%})."
+                ),
+            )
+        )
+    return payload, items
+
+
 def _run_fallback_react(campaign_id: str) -> AgentTrajectory:
-    """Deterministic policy execution following the exact same read-only tools."""
+    """Two-agent deterministic Propose -> Critique -> Finalize loop."""
     tool_calls_log: list[ToolCallRecord] = []
 
     def call_logged(step: int, name: str, args: dict[str, Any]) -> Any:
@@ -318,7 +599,6 @@ def _run_fallback_react(campaign_id: str) -> AgentTrajectory:
     immature_markets = sorted({r["market"] for r in perf_rows if not r["is_mature"]})
     mature_rows = [r for r in perf_rows if r["is_mature"]]
 
-    # Strict eligibility: mature, guardrail-compliant, and within primary target (or <= 1.05x target).
     eligible = [
         r
         for r in mature_rows
@@ -327,87 +607,17 @@ def _run_fallback_react(campaign_id: str) -> AgentTrajectory:
         and r["primary_kpi_value"] <= primary_target * 1.05
     ]
 
-    allocations_payload: list[dict[str, Any]] = []
-    allocation_items: list[AllocationItem] = []
-
-    if not eligible:
-        unallocated_budget = round(total_budget, 2)
-        unallocated_reason = (
-            f"100% of ${total_budget:,.2f} held unallocated: zero mature ad segments satisfy both "
-            f"{brief['primary_kpi']} <= ${primary_target:.2f} and {brief['guardrail_metric']} <= {guardrail_limit:.2%}."
-        )
-    else:
-        reserve_ratio = 0.25 if immature_markets else 0.0
-        reserve_amount = round(total_budget * reserve_ratio, 2)
-        deployable = round(total_budget - reserve_amount, 2)
-
-        # Weight deployable spend inversely by primary CPA among top eligible segments (up to 4 slices).
-        ranked = sorted(eligible, key=lambda r: r["primary_kpi_value"])[:4]
-        inv_scores = [1.0 / max(r["primary_kpi_value"], 0.01) for r in ranked]
-        score_sum = sum(inv_scores)
-
-        running_alloc = 0.0
-        for idx, (row, inv) in enumerate(zip(ranked, inv_scores)):
-            if idx == len(ranked) - 1:
-                amount = round(deployable - running_alloc, 2)
-            else:
-                amount = round(deployable * (inv / score_sum), 2)
-                running_alloc += amount
-
-            if amount <= 0:
-                continue
-
-            allocations_payload.append(
-                {
-                    "ad_id": row["ad_id"],
-                    "version_id": row["version_id"],
-                    "market": row["market"],
-                    "allocated_spend": amount,
-                }
-            )
-            allocation_items.append(
-                AllocationItem(
-                    ad_id=row["ad_id"],
-                    version_id=row["version_id"],
-                    market=row["market"],
-                    amount=amount,
-                    rationale=(
-                        f"Mature segment ({row['max_days_since_launch']}d >= {lag_days}d lag) with "
-                        f"{brief['primary_kpi']} ${row['primary_kpi_value']:.2f} (target <= ${primary_target:.2f}) "
-                        f"and {brief['guardrail_metric']} {row['guardrail_rate']:.2%} (limit <= {guardrail_limit:.2%})."
-                    ),
-                )
-            )
-
-        unallocated_budget = round(total_budget - sum(a.amount for a in allocation_items), 2)
-        if immature_markets:
-            unallocated_reason = (
-                f"Held ${unallocated_budget:,.2f} ({reserve_ratio:.0%}) reserve because market(s) "
-                f"{', '.join(immature_markets)} are within the {lag_days}-day attribution lag window."
-            )
-        else:
-            unallocated_reason = (
-                "All mature markets have completed attribution; full budget deployed to compliant winners."
-            )
-
-    sim_result = call_logged(
-        4,
-        "validate_and_simulate_plan",
-        {"campaign_id": campaign_id, "allocations": allocations_payload},
-    )
-    if not sim_result["is_valid"]:
-        raise RuntimeError(f"Fallback simulation failed validation: {sim_result['errors']}")
-
     creative_recs = _build_grounded_creative_recommendations(perf_rows, creatives, brief)
 
     next_tests: list[NextTest] = []
     if immature_markets:
+        reserve_preview = round(total_budget * (1.0 if not eligible else 0.25), 2)
         for m in immature_markets:
             next_tests.append(
                 NextTest(
                     market_or_ad=f"Market {m}",
                     test_design=(
-                        f"Hold ${unallocated_budget:,.2f} reserve and observe existing spend in {m} "
+                        f"Hold ${reserve_preview:,.2f} reserve and observe existing spend in {m} "
                         f"through day {lag_days} before scaling."
                     ),
                     success_metric=(
@@ -442,40 +652,99 @@ def _run_fallback_react(campaign_id: str) -> AgentTrajectory:
             )
         )
 
-    triggers: list[str] = []
-    if immature_markets:
-        triggers.append(
-            f"Release ${unallocated_budget:,.2f} reserve to {', '.join(immature_markets)} once "
-            f"days_since_launch >= {lag_days} IF mature {brief['primary_kpi']} <= ${primary_target:.2f} "
-            f"AND {brief['guardrail_metric']} <= {guardrail_limit:.2%}."
-        )
-    if not eligible:
-        triggers.append(
-            f"Keep 100% (${total_budget:,.2f}) paused/unallocated until a controlled test produces "
-            f"{brief['primary_kpi']} <= ${primary_target:.2f} AND {brief['guardrail_metric']} <= {guardrail_limit:.2%} "
-            f"after {lag_days} attribution days."
-        )
-    triggers.append(
-        f"Pause any funded ad slice immediately if rolling {brief['guardrail_metric']} exceeds "
-        f"{guardrail_limit:.2%} or mature {brief['primary_kpi']} rises above ${primary_target * 1.15:.2f}."
-    )
+    def _assemble_plan(diversify_ads: bool, step_num: int) -> tuple[CampaignDecisionPlan, dict[str, Any]]:
+        if not eligible:
+            alloc_payload: list[dict[str, Any]] = []
+            alloc_items: list[AllocationItem] = []
+            unalloc = round(total_budget, 2)
+            unalloc_reason = (
+                f"100% of ${total_budget:,.2f} held unallocated: zero mature ad segments satisfy both "
+                f"{brief['primary_kpi']} <= ${primary_target:.2f} and {brief['guardrail_metric']} <= {guardrail_limit:.2%}."
+            )
+        else:
+            reserve_ratio = 0.25 if immature_markets else 0.0
+            deployable = round(total_budget - round(total_budget * reserve_ratio, 2), 2)
+            alloc_payload, alloc_items = _build_diversified_slices(
+                eligible, deployable, total_budget, brief, diversify_ads=diversify_ads
+            )
+            unalloc = round(total_budget - sum(a.amount for a in alloc_items), 2)
+            if immature_markets:
+                unalloc_reason = (
+                    f"Held ${unalloc:,.2f} ({reserve_ratio:.0%}) reserve because market(s) "
+                    f"{', '.join(immature_markets)} are within the {lag_days}-day attribution lag window."
+                )
+            elif diversify_ads:
+                unalloc_reason = (
+                    "All mature markets have completed attribution; budget diversified across valid ads to avoid saturation."
+                )
+            else:
+                unalloc_reason = (
+                    "All mature markets have completed attribution; full budget deployed to compliant winners."
+                )
 
-    plan = CampaignDecisionPlan(
-        campaign_id=campaign_id,
-        allocations=allocation_items,
-        unallocated_budget=unallocated_budget,
-        unallocated_reason=unallocated_reason,
-        creative_recommendations=creative_recs,
-        next_tests=next_tests,
-        plan_change_triggers=triggers,
-    )
+        sim = call_logged(
+            step_num,
+            "validate_and_simulate_plan",
+            {"campaign_id": campaign_id, "allocations": alloc_payload},
+        )
+        if not sim["is_valid"]:
+            raise RuntimeError(f"Fallback simulation failed validation: {sim['errors']}")
 
+        triggers: list[str] = []
+        if immature_markets:
+            triggers.append(
+                f"Release ${unalloc:,.2f} reserve to {', '.join(immature_markets)} once "
+                f"days_since_launch >= {lag_days} IF mature {brief['primary_kpi']} <= ${primary_target:.2f} "
+                f"AND {brief['guardrail_metric']} <= {guardrail_limit:.2%}."
+            )
+        if not eligible:
+            triggers.append(
+                f"Keep 100% (${total_budget:,.2f}) paused/unallocated until a controlled test produces "
+                f"{brief['primary_kpi']} <= ${primary_target:.2f} AND {brief['guardrail_metric']} <= {guardrail_limit:.2%} "
+                f"after {lag_days} attribution days."
+            )
+        triggers.append(
+            f"Pause any funded ad slice immediately if rolling {brief['guardrail_metric']} exceeds "
+            f"{guardrail_limit:.2%} or mature {brief['primary_kpi']} rises above ${primary_target * 1.15:.2f}."
+        )
+
+        plan_obj = CampaignDecisionPlan(
+            campaign_id=campaign_id,
+            allocations=alloc_items,
+            unallocated_budget=unalloc,
+            unallocated_reason=unalloc_reason,
+            creative_recommendations=creative_recs,
+            next_tests=next_tests,
+            plan_change_triggers=triggers,
+        )
+        return plan_obj, sim
+
+    # Step 1: Media Buyer Draft
+    draft_plan, draft_sim = _assemble_plan(diversify_ads=False, step_num=4)
+    # Step 2: Guardrail Auditor Critique
+    critique = _audit_plan_deterministic(draft_plan, brief, perf_rows, draft_sim)
+    auditor_history = [critique]
+    final_plan = draft_plan
+    revision_count = 0
+
+    # Step 3: Revision loop (max 2 rounds) if Auditor rejects draft
+    if not critique.approved:
+        revision_count = 1
+        final_plan, revised_sim = _assemble_plan(diversify_ads=True, step_num=5)
+        critique = _audit_plan_deterministic(final_plan, brief, perf_rows, revised_sim)
+        auditor_history.append(critique)
+
+    _log_critic_loop(campaign_id, draft_plan, critique, final_plan, revision_count)
     return AgentTrajectory(
         campaign_id=campaign_id,
         provider="deterministic_fallback",
-        model="policy-react-v1",
+        model="policy-react-v2",
         tool_calls=tool_calls_log,
-        final_plan=plan,
+        draft_plan=draft_plan,
+        auditor_critique=critique,
+        auditor_history=auditor_history,
+        revision_count=revision_count,
+        final_plan=final_plan,
     )
 
 

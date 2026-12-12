@@ -79,6 +79,8 @@ if eval_results:
                 "Math": "PASS" if checks["budget_math"]["passed"] else "FAIL",
                 "Guardrail": "PASS" if checks["guardrail_compliance"]["passed"] else "FAIL",
                 "Immature": "PASS" if checks["immature_market_handling"]["passed"] else "FAIL",
+                "Saturation": "PASS" if checks.get("saturation_awareness", {}).get("passed", True) else "FAIL",
+                "Auditor": "PASS" if checks.get("auditor_trace", {}).get("passed", True) else "FAIL",
                 "Traps": "PASS" if checks["counterfactual_traps"]["passed"] else "FAIL",
                 "Judge": item["llm_judge"]["overall_score"],
                 "Overall": "PASS" if item["passed"] else "FAIL",
@@ -149,6 +151,20 @@ with right:
             st.markdown(f"- **{rec['target_ad_id']}**: {rec['proposed_change']} *(Hypothesis: {rec['hypothesis']})*")
         for trig in plan["plan_change_triggers"]:
             st.markdown(f"- **Trigger**: {trig}")
+
+        with st.expander("🔍 Auditor Critique & Revision History"):
+            rev_count = trace.get("revision_count", 0)
+            critique = trace.get("auditor_critique")
+            draft = trace.get("draft_plan")
+            aud_hist = trace.get("auditor_history", [])
+            st.write(f"**Revision Rounds:** `{rev_count}`")
+            if critique:
+                st.write(f"**Final Auditor Status:** `{'APPROVED' if critique.get('approved') else 'REJECTED'}`")
+            if aud_hist:
+                st.json({"auditor_history": aud_hist})
+            if draft:
+                st.caption("Media Buyer Initial Draft Allocations vs. Final Plan")
+                st.json({"draft_allocations": draft.get("allocations", []), "final_allocations": plan.get("allocations", [])})
 
         with st.expander("Tool-Call Execution Trace"):
             for tc in trace["tool_calls"]:

@@ -10,6 +10,17 @@ from typing import Any
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "campaigns.db"
 ALLOWED_GROUP_BY = {"ad_id", "version_id", "market", "is_mature"}
+SATURATION_ALPHA = 0.18
+SATURATION_CPA_INFLATION_THRESHOLD = 0.15
+
+
+def _confidence_tier(fulfilled_count: int) -> str:
+    """Bayesian sample-size confidence tier from historical conversions."""
+    if fulfilled_count < 15:
+        return "LOW"
+    if fulfilled_count < 50:
+        return "MEDIUM"
+    return "HIGH"
 
 
 def get_db_path() -> Path:
@@ -110,6 +121,7 @@ def query_performance(
                 "guardrail_rate": guardrail_rate,
                 "guardrail_limit": brief["guardrail_limit"],
                 "guardrail_compliant": guardrail_rate <= brief["guardrail_limit"],
+                "confidence_tier": _confidence_tier(fulfilled),
                 "attribution_warning": (
                     None
                     if is_mature
@@ -179,13 +191,21 @@ def validate_and_simulate_plan(campaign_id: str, allocations: list[dict[str, Any
             continue
 
         cpa = row["primary_kpi_value"]
+        historical_spend = float(row["spend"])
         fulfill_rate = max(row["fulfillment_rate"], 0.05)
         guardrail_rate = row["guardrail_rate"]
+        confidence = row["confidence_tier"]
 
         if not row["is_mature"]:
             warnings.append(
                 f"Allocation of ${spend:.2f} targets immature segment ({ad_id}/{version_id}/{market}); "
                 "consider holding reserve until attribution matures."
+            )
+
+        if confidence == "LOW":
+            warnings.append(
+                f"LOW confidence segment ({ad_id}/{version_id}/{market}, "
+                f"{row['fulfilled_or_qualified']} historical conversions); cap test spend."
             )
 
         if not row["guardrail_compliant"]:
@@ -194,7 +214,20 @@ def validate_and_simulate_plan(campaign_id: str, allocations: list[dict[str, Any
                 f"({guardrail_rate:.4f} > limit {brief['guardrail_limit']:.4f})."
             )
 
-        expected_fulfilled = (spend / cpa) if (cpa and cpa > 0) else 0.0
+        projected_cpa = cpa
+        cpa_inflation = 0.0
+        item_saturation_warning = False
+        if cpa and cpa > 0 and historical_spend > 0 and spend > historical_spend:
+            projected_cpa = round(cpa * ((spend / historical_spend) ** SATURATION_ALPHA), 2)
+            cpa_inflation = (projected_cpa - cpa) / cpa
+            if cpa_inflation > SATURATION_CPA_INFLATION_THRESHOLD:
+                item_saturation_warning = True
+                warnings.append(
+                    f"Saturation warning on {ad_id}/{version_id}/{market}: scaling ${historical_spend:.2f} -> "
+                    f"${spend:.2f} inflates CPA by {cpa_inflation:.1%} (${cpa:.2f} -> ${projected_cpa:.2f})."
+                )
+
+        expected_fulfilled = (spend / projected_cpa) if (projected_cpa and projected_cpa > 0) else 0.0
         expected_orders = expected_fulfilled / fulfill_rate
         expected_guardrails = expected_orders * guardrail_rate
 
@@ -208,7 +241,12 @@ def validate_and_simulate_plan(campaign_id: str, allocations: list[dict[str, Any
                 "version_id": version_id,
                 "market": market,
                 "allocated_spend": round(spend, 2),
+                "historical_spend": round(historical_spend, 2),
                 "historical_cpa": cpa,
+                "projected_cpa": projected_cpa,
+                "cpa_inflation_pct": round(cpa_inflation * 100.0, 2),
+                "saturation_warning": item_saturation_warning,
+                "confidence_tier": confidence,
                 "historical_guardrail_rate": guardrail_rate,
                 "is_mature": row["is_mature"],
                 "projected_fulfilled_or_qualified": round(expected_fulfilled, 2),
@@ -241,6 +279,7 @@ def validate_and_simulate_plan(campaign_id: str, allocations: list[dict[str, Any
         "projected_blended_guardrail_rate": blended_guardrail,
         "guardrail_limit": brief["guardrail_limit"],
         "guardrail_compliant": guardrail_ok,
+        "saturation_warning": any(item["saturation_warning"] for item in line_items),
         "budget_valid": total_allocated <= total_budget + 1e-6,
         "is_valid": len(errors) == 0,
         "errors": errors,

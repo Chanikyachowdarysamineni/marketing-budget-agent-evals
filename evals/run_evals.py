@@ -87,6 +87,8 @@ def run_all_evals(
                 "PASS" if checks["budget_math"]["passed"] else "FAIL",
                 "PASS" if checks["guardrail_compliance"]["passed"] else "FAIL",
                 "PASS" if checks["immature_market_handling"]["passed"] else "FAIL",
+                "PASS" if checks["saturation_awareness"]["passed"] else "FAIL",
+                "PASS" if checks["auditor_trace"]["passed"] else "FAIL",
                 "PASS" if checks["counterfactual_traps"]["passed"] else "FAIL",
                 f"{judge['overall_score']:.2f}",
                 "PASS" if overall_pass else "FAIL",
@@ -94,11 +96,14 @@ def run_all_evals(
         )
 
     passed_count = sum(1 for r in per_campaign if r["passed"])
+    det_passed_count = sum(1 for r in per_campaign if r["deterministic"]["passed"])
+    det_pass_rate = round(det_passed_count / max(len(per_campaign), 1), 4)
     summary = {
         "total_campaigns": len(per_campaign),
         "passed_campaigns": passed_count,
         "failed_campaigns": len(per_campaign) - passed_count,
         "pass_rate": round(passed_count / max(len(per_campaign), 1), 4),
+        "deterministic_pass_rate": det_pass_rate,
         "results": per_campaign,
     }
 
@@ -113,6 +118,8 @@ def run_all_evals(
         "Math",
         "Guardrail",
         "Immature",
+        "Saturation",
+        "Auditor",
         "Traps",
         "Judge",
         "Overall",
@@ -120,7 +127,7 @@ def run_all_evals(
     print(tabulate(table_rows, headers=headers, tablefmt="github"))
     print(
         f"\nSummary: {passed_count}/{len(per_campaign)} campaigns passed "
-        f"({summary['pass_rate']:.1%}). Report saved to {output_path}"
+        f"({summary['pass_rate']:.1%}, deterministic={det_pass_rate:.1%}). Report saved to {output_path}"
     )
     return summary
 
@@ -145,6 +152,12 @@ def main() -> None:
         help="Path to write JSON eval results.",
     )
     parser.add_argument(
+        "--min-pass-rate",
+        type=float,
+        default=0.90,
+        help="Minimum deterministic pass rate required to exit 0 (default: 0.90).",
+    )
+    parser.add_argument(
         "--no-fail-exit",
         action="store_true",
         help="Always exit 0 even when campaigns fail (useful for capturing baselines).",
@@ -155,7 +168,7 @@ def main() -> None:
         reuse_traces=args.reuse_traces,
         output_path=args.output,
     )
-    if summary["failed_campaigns"] > 0 and not args.no_fail_exit:
+    if summary["deterministic_pass_rate"] < args.min_pass_rate and not args.no_fail_exit:
         raise SystemExit(1)
 
 

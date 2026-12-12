@@ -23,8 +23,23 @@ def test_tools_and_maturity_splitting() -> None:
     assert brief["campaign_id"] == "CAMP_013"
     perf = query_performance("CAMP_013", ["ad_id", "version_id", "market"], include_immature=True)
     assert any(not row["is_mature"] for row in perf)
+    assert all(row["confidence_tier"] in ("LOW", "MEDIUM", "HIGH") for row in perf)
     creatives = inspect_creative_details("CAMP_013")
     assert len(creatives) >= 3
+
+
+def test_diminishing_returns_saturation_curve() -> None:
+    brief = get_client_brief("CAMP_001")
+    perf = query_performance("CAMP_001", ["ad_id", "version_id", "market"], include_immature=False)
+    ad2_de = next(r for r in perf if r["ad_id"] == "AD_02" and r["version_id"] == "V2" and r["market"] == "DE")
+    sim = validate_and_simulate_plan(
+        "CAMP_001",
+        [{"ad_id": "AD_02", "version_id": "V2", "market": "DE", "allocated_spend": brief["total_budget"]}],
+    )
+    item = sim["line_items"][0]
+    assert item["projected_cpa"] > ad2_de["primary_kpi_value"]
+    assert sim["saturation_warning"] is True
+    assert item["saturation_warning"] is True
 
 
 def test_simulation_rejects_overspend_and_guardrail_breach() -> None:
@@ -38,9 +53,12 @@ def test_simulation_rejects_overspend_and_guardrail_breach() -> None:
     assert not sim["guardrail_compliant"]
 
 
-def test_auto_provider_gracefully_falls_back_and_passes_all_layers() -> None:
+def test_critic_loop_and_all_eval_layers() -> None:
     for cid in ("CAMP_001", "CAMP_007", "CAMP_013", "CAMP_021"):
         traj = run_campaign_agent(cid, provider="fallback", save_trace=False)
+        assert traj.draft_plan is not None
+        assert traj.auditor_critique is not None
+        assert traj.auditor_critique.approved is True
         det = run_deterministic_graders(traj, scenario_meta=SCENARIOS[cid])
         judge = evaluate_with_judge(traj, provider="fallback")
         assert det["passed"], f"{cid} deterministic failed: {det}"

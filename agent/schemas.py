@@ -61,6 +61,14 @@ class ToolCallRecord(BaseModel):
     output: Any
 
 
+class AuditorCritique(BaseModel):
+    """Structured Risk & Guardrail Auditor feedback on a Media Buyer draft plan."""
+
+    approved: bool
+    violations: list[str] = Field(default_factory=list)
+    required_adjustments: list[str] = Field(default_factory=list)
+
+
 class AgentTrajectory(BaseModel):
     """Full persisted execution trace for a single campaign decision."""
 
@@ -68,5 +76,9 @@ class AgentTrajectory(BaseModel):
     provider: str
     model: str
     tool_calls: list[ToolCallRecord]
+    draft_plan: CampaignDecisionPlan | None = None
+    auditor_critique: AuditorCritique | None = None
+    auditor_history: list[AuditorCritique] = Field(default_factory=list)
+    revision_count: int = 0
     final_plan: CampaignDecisionPlan
     raw_messages: list[dict[str, Any]] = Field(default_factory=list)

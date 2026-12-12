@@ -135,6 +135,71 @@ def check_counterfactual_traps(
     }
 
 
+def check_saturation_awareness(trajectory: AgentTrajectory) -> dict[str, Any]:
+    """Verify spend is not over-concentrated (>80%) in one ad when saturation triggers and alternatives exist."""
+    plan = trajectory.final_plan
+    brief = get_client_brief(plan.campaign_id)
+    total_budget = float(brief["total_budget"])
+    perf_rows = query_performance(
+        plan.campaign_id,
+        group_by=["ad_id", "version_id", "market"],
+        include_immature=True,
+    )
+    valid_ads = {
+        r["ad_id"]
+        for r in perf_rows
+        if r["is_mature"]
+        and r["guardrail_compliant"]
+        and r["primary_kpi_value"] is not None
+        and r["primary_kpi_value"] <= float(brief["primary_target"]) * 1.05
+    }
+    sim = validate_and_simulate_plan(
+        plan.campaign_id,
+        [
+            {"ad_id": a.ad_id, "version_id": a.version_id, "market": a.market, "allocated_spend": a.amount}
+            for a in plan.allocations
+        ],
+    )
+    ad_totals: dict[str, float] = {}
+    for a in plan.allocations:
+        ad_totals[a.ad_id] = ad_totals.get(a.ad_id, 0.0) + a.amount
+
+    max_share = max((amt / total_budget for amt in ad_totals.values()), default=0.0) if total_budget > 0 else 0.0
+    if len(valid_ads) >= 2 and sim.get("saturation_warning") and max_share > 0.80:
+        return {
+            "name": "saturation_awareness",
+            "passed": False,
+            "details": (
+                f"Over-concentrated {max_share:.1%} of budget in a single ad with saturation_warning=True "
+                f"despite {len(valid_ads)} valid ads ({sorted(valid_ads)})."
+            ),
+        }
+    return {
+        "name": "saturation_awareness",
+        "passed": True,
+        "details": f"max_ad_share={max_share:.1%}, saturation_warning={sim.get('saturation_warning')}, valid_ads={len(valid_ads)}",
+    }
+
+
+def check_auditor_trace(trajectory: AgentTrajectory) -> dict[str, Any]:
+    """Verify the two-agent Propose -> Critique -> Finalize loop ran and resolved violations."""
+    if trajectory.draft_plan is None or trajectory.auditor_critique is None:
+        return {
+            "name": "auditor_trace",
+            "passed": False,
+            "details": "Missing draft_plan or auditor_critique in trajectory.",
+        }
+    passed = bool(trajectory.auditor_critique.approved and trajectory.revision_count <= 2)
+    return {
+        "name": "auditor_trace",
+        "passed": passed,
+        "details": (
+            f"approved={trajectory.auditor_critique.approved}, revisions={trajectory.revision_count}, "
+            f"violations={trajectory.auditor_critique.violations}"
+        ),
+    }
+
+
 def run_deterministic_graders(
     trajectory: AgentTrajectory,
     scenario_meta: dict[str, Any] | None = None,
@@ -145,6 +210,8 @@ def run_deterministic_graders(
         check_budget_math(trajectory),
         check_guardrail_compliance(trajectory),
         check_immature_market_handling(trajectory),
+        check_saturation_awareness(trajectory),
+        check_auditor_trace(trajectory),
         check_counterfactual_traps(trajectory, scenario_meta),
     ]
     all_passed = all(c["passed"] for c in checks)
