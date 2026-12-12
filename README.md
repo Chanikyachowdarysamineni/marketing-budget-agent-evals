@@ -1,6 +1,12 @@
 # Autonomous Marketing Budget Allocation Agent & 3-Layer Evaluation Suite
 
-A production-structured Python agent and evaluation harness for performance marketing budget allocation across **30 client campaigns** (`ecommerce`, `b2b_saas`, and `mobile_app`), enforcing secondary guardrail limits, attribution-lag reserves, grounded creative recommendations, and counterfactual stress testing.
+A production-structured AI decision-making agent and 3-layer evaluation harness for performance marketing budget allocation across **30 multi-market client campaigns** (`ecommerce`, `b2b_saas`, and `mobile_app`). Instead of chasing vanity metrics (like raw clicks), the agent retrieves client briefs, queries attribution-aware performance logs, inspects ad creatives, enforces secondary business guardrails, and holds unallocated reserves when market data is still maturing.
+
+## Key Engineering Highlights
+
+- **Separation of Math & Reasoning:** Deterministic Python/SQL tools handle all metric aggregations, attribution lag filtering, and guardrail simulations so the LLM never hallucinates financial math.
+- **Edge-Case Resilience:** Built and tested against 4 real-world performance marketing traps (vanity clicks, guardrail breaches, attribution lag, and zero-valid-ad campaigns).
+- **3-Layer Evaluation Pipeline (`evals/`):** Automated grading across deterministic code checks (budget conservation, guardrail compliance, tool coverage), LLM-as-a-Judge / rubric claim verification, and counterfactual stress tests.
 
 ## System Architecture
 
@@ -13,6 +19,26 @@ flowchart LR
     P --> E2["Layer 2: Claim-to-Evidence Judge (evals/llm_judge.py)"]
     E1 --> OUT["eval_results.json + Streamlit Dashboard (app.py)"]
     E2 --> OUT
+```
+
+## Project Structure
+
+```text
+├── app.py                       # Streamlit dashboard to inspect plans, traces & evals
+├── data/
+│   └── generate_dataset.py      # Deterministic generator for 30 campaigns & edge cases
+├── agent/
+│   ├── schemas.py               # Pydantic structured output models
+│   ├── tools.py                 # Read-only brief, performance, creative & simulation tools
+│   ├── prompts.py               # Guardrail-enforced system instructions
+│   └── runner.py                # ReAct loop (OpenAI, Anthropic, fallback & baseline)
+├── evals/
+│   ├── deterministic_graders.py # Layer 1 & 3 constraint, math & trap checks
+│   ├── llm_judge.py             # Layer 2 claim-to-evidence & comparison logic evaluator
+│   └── run_evals.py             # Batch runner across all 30 campaigns
+├── tests/
+│   └── test_pipeline.py         # Pytest unit & integration tests
+└── requirements.txt
 ```
 
 ## Four Counterfactual Edge-Case Traps Solved
