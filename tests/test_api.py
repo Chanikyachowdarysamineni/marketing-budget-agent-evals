@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -146,3 +147,99 @@ def test_api_key_lifecycle_and_v1_allocate_auth() -> None:
         client.post("/api/v1/campaigns/CAMP_001/allocate?provider=fallback", headers={"X-API-Key": raw_key}).status_code
         == 401
     )
+
+
+def _parse_sse(raw_text: str) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    for block in raw_text.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        evt_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                evt_name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+        if data_lines:
+            events.append((evt_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_bootstrap_and_command_stream_auto_switching() -> None:
+    boot = client.get("/api/bootstrap")
+    assert boot.status_code == 200
+    bdata = boot.json()
+    assert bdata["portfolio"]["total_campaigns"] == 30
+    assert bdata["active_campaign_id"].startswith("CAMP_")
+    assert "brief" in bdata["active_details"]
+
+    # 1. Explicit ID match
+    r1 = client.post(
+        "/api/command/stream?provider=fallback",
+        headers=UI_HDR,
+        json={"prompt": "Analyze CAMP_007", "current_campaign_id": "CAMP_001"},
+    )
+    assert r1.status_code == 200
+    ev1 = _parse_sse(r1.text)
+    assert ev1[0][0] == "campaign_switched"
+    assert ev1[0][1]["campaign_id"] == "CAMP_007"
+    assert any(name == "final_plan" for name, _ in ev1)
+
+    # 2. Mid-conversation semantic switch from CAMP_007 to a SaaS campaign
+    r2 = client.post(
+        "/api/command/stream?provider=fallback",
+        headers=UI_HDR,
+        json={"prompt": "Now check the SaaS download campaign", "current_campaign_id": "CAMP_007"},
+    )
+    assert r2.status_code == 200
+    ev2 = _parse_sse(r2.text)
+    assert ev2[0][0] == "campaign_switched"
+    switched_id = ev2[0][1]["campaign_id"]
+    assert switched_id != "CAMP_007"
+    assert ev2[0][1]["industry"] == "b2b_saas"
+
+    # 3. Return-rate spike ecommerce scenario
+    r3 = client.post(
+        "/api/command/stream?provider=fallback",
+        headers=UI_HDR,
+        json={"prompt": "Audit the e-commerce campaign with a return-rate spike", "current_campaign_id": switched_id},
+    )
+    assert r3.status_code == 200
+    ev3 = _parse_sse(r3.text)
+    assert ev3[0][1]["industry"] == "ecommerce"
+
+    # 4. Zero-valid-ad scenario holds full reserve
+    r4 = client.post(
+        "/api/command/stream?provider=fallback",
+        headers=UI_HDR,
+        json={"prompt": "Find a campaign with zero valid ads and hold reserve", "current_campaign_id": "CAMP_007"},
+    )
+    assert r4.status_code == 200
+    ev4 = _parse_sse(r4.text)
+    assert ev4[0][1]["campaign_id"] in {"CAMP_021", "CAMP_022"}
+    final_evt = next(payload for name, payload in ev4 if name == "final_plan")
+    assert len(final_evt["final_plan"]["allocations"]) == 0
+    assert final_evt["final_plan"]["unallocated_budget"] > 0
+
+    # 5. What-if simulation preserves current immature-market campaign and emits chat_reply
+    r5 = client.post(
+        "/api/command/stream?provider=fallback",
+        headers=UI_HDR,
+        json={
+            "prompt": "What if the lagging market matures at a $20 CPA?",
+            "current_campaign_id": "CAMP_013",
+        },
+    )
+    assert r5.status_code == 200
+    ev5 = _parse_sse(r5.text)
+    assert ev5[0][1]["campaign_id"] == "CAMP_013"
+    assert ev5[0][1]["intent_type"] == "what_if_simulation"
+    assert any(name == "chat_reply" for name, _ in ev5)
+
+
+def test_frontend_has_no_select_dropdowns() -> None:
+    frontend_src = ROOT / "frontend" / "src"
+    for jsx_file in frontend_src.rglob("*.jsx"):
+        content = jsx_file.read_text(encoding="utf-8")
+        assert "<select" not in content.lower(), f"Unexpected <select> found in {jsx_file}"

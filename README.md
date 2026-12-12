@@ -32,7 +32,8 @@ flowchart LR
 
 ```text
 ├── api/
-│   ├── server.py                # FastAPI backend with SSE streaming, history & v1 allocate API
+│   ├── server.py                # FastAPI backend with NLP command SSE stream, history & v1 allocate API
+│   ├── intent_router.py         # Deterministic + semantic LLM campaign intent resolver
 │   ├── db_history.py            # SQLite persistence (agent_runs, chat_messages, api_keys)
 │   └── auth.py                  # SHA-256 X-API-Key generation & verification middleware
 ├── frontend/                    # React + Vite + Tailwind + Lucide + Recharts web UI
@@ -114,7 +115,7 @@ flowchart LR
      ```bash
      cd frontend && npm install && npm run dev
      ```
-   - **How the Web Studio connects to the agent:** `POST /api/campaigns/{campaign_id}/run` executes `run_campaign_agent` and streams `tool_call`, `draft_plan`, `auditor_critique`, and `final_plan` events over Server-Sent Events (SSE), while `POST /api/campaigns/{campaign_id}/chat` routes "what-if" scenarios (market maturity, forced spend overrides, budget scaling) directly through `query_performance`, `inspect_creative_details`, and `validate_and_simulate_plan` ($\alpha = 0.18$).
+   - **How the Command-Center UI connects to the agent:** `GET /api/bootstrap` loads 30-campaign portfolio telemetry and the latest active context. `POST /api/command/stream` resolves natural-language prompts via `api/intent_router.py` (without manual campaign dropdowns), emits `campaign_switched` over SSE, and streams `tool_call`, `draft_plan`, `auditor_critique`, `final_plan`, and `chat_reply` events backed by `query_performance`, `inspect_creative_details`, and `validate_and_simulate_plan` ($\alpha = 0.18$).
 
 7. **Alternative: Launch the single-file Streamlit dashboard:**
    ```bash

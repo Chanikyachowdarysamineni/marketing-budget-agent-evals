@@ -198,6 +198,16 @@ def list_campaign_history(campaign_id: str) -> dict[str, Any]:
     return {"campaign_id": campaign_id, "runs": runs, "chat_messages": messages}
 
 
+def get_latest_active_campaign() -> str | None:
+    """Return the most recently executed campaign_id from agent_runs, if any."""
+    init_history_tables()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT campaign_id FROM agent_runs ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+    return row["campaign_id"] if row else None
+
+
 def get_run_by_id(run_id: str) -> dict[str, Any] | None:
     """Retrieve a full historical run snapshot by run_id."""
     init_history_tables()

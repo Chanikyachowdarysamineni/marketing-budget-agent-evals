@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import re
 import sqlite3
@@ -23,12 +24,14 @@ from api.auth import (
     verify_api_or_internal_ui,
 )
 from api.db_history import (
+    get_latest_active_campaign,
     get_run_by_id,
     init_history_tables,
     list_campaign_history,
     save_agent_run,
     save_chat_message,
 )
+from api.intent_router import resolve_campaign_from_prompt
 from agent.runner import LOGS_DIR, run_campaign_agent
 from agent.schemas import AgentTrajectory
 from agent.tools import (
@@ -47,7 +50,14 @@ from evals.run_evals import RESULTS_PATH, run_all_evals
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = ROOT / "eval_baseline.json"
 
-app = FastAPI(title="Marketing Budget Allocation Agent API", version="2.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    _ensure_db()
+    init_history_tables()
+    yield
+
+
+app = FastAPI(title="Marketing Budget Allocation Agent API", version="2.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -62,15 +72,15 @@ class ChatRequest(BaseModel):
     current_plan: dict[str, Any] | None = None
 
 
+class CommandStreamRequest(BaseModel):
+    prompt: str
+    current_campaign_id: str | None = None
+    current_plan: dict[str, Any] | None = None
+
+
 class CreateKeyRequest(BaseModel):
     key_name: str
     scopes: list[str] = ["run:read", "agent:execute"]
-
-
-@app.on_event("startup")
-def on_startup() -> None:
-    _ensure_db()
-    init_history_tables()
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -707,6 +717,179 @@ def delete_key(key_id: str) -> dict[str, Any]:
     if not revoked:
         raise HTTPException(status_code=404, detail=f"API key not found: {key_id}")
     return {"key_id": key_id, "revoked": True}
+
+
+@app.get("/api/bootstrap")
+def bootstrap() -> dict[str, Any]:
+    """Return portfolio-wide aggregate telemetry plus the most recently active campaign context."""
+    db_path = _ensure_db()
+    scenarios = _read_json(SCENARIOS_PATH) or {}
+    eval_data = _read_json(RESULTS_PATH) or {}
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT campaign_id, total_budget FROM client_briefs").fetchall()
+
+    total_budget = round(sum(float(r["total_budget"]) for r in rows), 2)
+    guardrail_alerts = sum(1 for cid, m in scenarios.items() if "guardrail_breach" in m.get("scenarios", []))
+    immature_count = sum(1 for cid, m in scenarios.items() if "immature_market" in m.get("scenarios", []))
+    zero_valid_count = sum(1 for cid, m in scenarios.items() if m.get("zero_valid_ad"))
+
+    active_cid = get_latest_active_campaign() or "CAMP_001"
+    active_details = get_campaign_details(active_cid)
+    active_history = list_campaign_history(active_cid)
+
+    return {
+        "portfolio": {
+            "total_campaigns": len(rows),
+            "total_managed_budget": total_budget,
+            "guardrail_alert_campaigns": guardrail_alerts,
+            "immature_market_campaigns": immature_count,
+            "zero_valid_campaigns": zero_valid_count,
+            "eval_pass_rate": eval_data.get("pass_rate"),
+            "eval_passed": eval_data.get("passed_campaigns"),
+            "eval_total": eval_data.get("total_campaigns"),
+        },
+        "active_campaign_id": active_cid,
+        "active_details": active_details,
+        "active_history": active_history,
+    }
+
+
+@app.post("/api/command/stream")
+async def command_stream(
+    payload: CommandStreamRequest,
+    provider: str = Query("auto", pattern="^(auto|openai|anthropic|fallback)$"),
+    auth: dict[str, Any] = Depends(verify_api_or_internal_ui),
+) -> StreamingResponse:
+    """Resolve natural-language intent -> switch campaign context -> stream real-time SSE events."""
+    _ensure_db()
+    resolution = resolve_campaign_from_prompt(payload.prompt, payload.current_campaign_id)
+    target_cid = resolution["target_campaign_id"]
+    intent_type = resolution["intent_type"]
+    details = get_campaign_details(target_cid)
+    history = list_campaign_history(target_cid)
+    switched = target_cid != payload.current_campaign_id
+
+    async def stream() -> AsyncIterator[str]:
+        t_start = time.perf_counter()
+        yield _sse_event(
+            "campaign_switched",
+            {
+                "campaign_id": target_cid,
+                "client_name": details["brief"]["client_name"],
+                "industry": details["brief"]["industry"],
+                "switch_reason": resolution["reasoning"],
+                "intent_type": intent_type,
+                "confidence": resolution["confidence"],
+                "switched": switched,
+                "details": details,
+                "history": history,
+                "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+            },
+        )
+
+        if intent_type == "global_summary":
+            yield _sse_event(
+                "agent_phase",
+                {"phase": "media_buyer", "status": "summarizing", "message": "Aggregating 30-campaign portfolio telemetry...", "elapsed_ms": 1.0},
+            )
+            boot = bootstrap()["portfolio"]
+            reply = (
+                f"**30-Campaign Portfolio Summary:**\n"
+                f"- Total Managed Budget: **${boot['total_managed_budget']:,.2f}** across **{boot['total_campaigns']}** campaigns.\n"
+                f"- Guardrail Breach Scenarios: **{boot['guardrail_alert_campaigns']}** | "
+                f"Immature Attribution Windows: **{boot['immature_market_campaigns']}** | "
+                f"Zero-Valid-Ad Reserves: **{boot['zero_valid_campaigns']}**.\n"
+                + (
+                    f"- Latest Eval Pass Rate: **{boot['eval_passed']}/{boot['eval_total']} ({boot['eval_pass_rate'] * 100:.1f}%)**."
+                    if boot.get("eval_total")
+                    else ""
+                )
+            )
+            save_chat_message(target_cid, "user", payload.prompt)
+            save_chat_message(target_cid, "assistant", reply)
+            yield _sse_event(
+                "chat_reply",
+                {
+                    "reply": reply,
+                    "updated_plan": None,
+                    "simulation": details.get("simulation"),
+                    "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                },
+            )
+            yield _sse_event("done", {"campaign_id": target_cid, "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1)})
+            return
+
+        if intent_type == "what_if_simulation":
+            base_plan = (
+                payload.current_plan
+                if (not switched and payload.current_plan is not None)
+                else (details["trace"]["final_plan"] if details.get("trace") else None)
+            )
+            chat_req = ChatRequest(message=payload.prompt, current_plan=base_plan)
+
+            yield _sse_event(
+                "agent_phase",
+                {"phase": "media_buyer", "status": "analyzing", "message": f"Running deterministic simulator on {target_cid}...", "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1)},
+            )
+            t0 = time.perf_counter()
+            perf = await asyncio.to_thread(query_performance, target_cid, ["ad_id", "version_id", "market"], True)
+            yield _sse_event(
+                "tool_call",
+                {
+                    "step": 1,
+                    "tool_name": "query_performance",
+                    "arguments": {"campaign_id": target_cid, "group_by": ["ad_id", "version_id", "market"], "include_immature": True},
+                    "output": perf,
+                    "output_summary": _summarize_tool_output("query_performance", perf),
+                    "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                },
+            )
+            t1 = time.perf_counter()
+            result = await asyncio.to_thread(what_if_chat, target_cid, chat_req, auth)
+            sim = result.get("simulation")
+            if sim is not None:
+                yield _sse_event(
+                    "tool_call",
+                    {
+                        "step": 2,
+                        "tool_name": "validate_and_simulate_plan",
+                        "arguments": {"campaign_id": target_cid, "scenario": payload.prompt},
+                        "output": sim,
+                        "output_summary": _summarize_tool_output("validate_and_simulate_plan", sim),
+                        "duration_ms": round((time.perf_counter() - t1) * 1000, 1),
+                        "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                    },
+                )
+            yield _sse_event(
+                "chat_reply",
+                {
+                    "reply": result["reply"],
+                    "updated_plan": result.get("updated_plan"),
+                    "simulation": sim,
+                    "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                },
+            )
+            yield _sse_event("done", {"campaign_id": target_cid, "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1)})
+            return
+
+        # Default: run_new or inspect_existing -> stream live Media Buyer + Guardrail Auditor Critic loop
+        inner_resp = await run_campaign_stream(
+            campaign_id=target_cid,
+            provider=provider,
+            auth=auth,
+            user_prompt=payload.prompt,
+        )
+        async for chunk in inner_resp.body_iterator:
+            yield chunk if isinstance(chunk, str) else chunk.decode("utf-8")
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/evals")
