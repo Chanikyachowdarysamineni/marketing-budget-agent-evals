@@ -69,3 +69,22 @@ def test_evals_endpoint() -> None:
     resp = client.get("/api/evals")
     assert resp.status_code == 200
     assert resp.json()["evals"]["total_campaigns"] == 30
+
+
+def test_unified_interact_sse_endpoint() -> None:
+    r_run = client.post(
+        "/api/campaigns/CAMP_002/interact?provider=fallback",
+        json={"message": "Run full budget allocation and guardrail audit"},
+    )
+    assert r_run.status_code == 200
+    assert "event: auditor_critique" in r_run.text
+    assert "event: final_plan" in r_run.text
+
+    r_whatif = client.post(
+        "/api/campaigns/CAMP_013/interact?provider=fallback",
+        json={"message": "What happens if Market 3 finishes maturing at a $22 CPA?"},
+    )
+    assert r_whatif.status_code == 200
+    assert "event: tool_call" in r_whatif.text
+    assert "event: assistant_reply" in r_whatif.text
+    assert "event: done" in r_whatif.text

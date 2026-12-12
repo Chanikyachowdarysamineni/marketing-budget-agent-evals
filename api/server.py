@@ -459,6 +459,109 @@ def what_if_chat(campaign_id: str, payload: ChatRequest) -> dict[str, Any]:
     }
 
 
+@app.post("/api/campaigns/{campaign_id}/interact")
+async def interact_with_agent(
+    campaign_id: str,
+    payload: ChatRequest,
+    provider: str = Query("auto", pattern="^(auto|openai|anthropic|fallback)$"),
+) -> StreamingResponse:
+    """Unified real-time SSE agent interaction endpoint for full runs and follow-up what-ifs."""
+    _ensure_db()
+    try:
+        get_client_brief(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    msg = payload.message.strip()
+    msg_low = msg.lower()
+    is_followup = any(
+        kw in msg_low
+        for kw in ("what if", "what happens", "matur", "why", "force", "re-simulat", "+20%", "% budget", "click", "reserve", "explain", "ad ")
+    )
+    wants_full_run = (payload.current_plan is None and not is_followup) or (
+        any(kw in msg_low for kw in ("run", "analyz", "allocate", "recommend", "audit", "optimize"))
+        and not is_followup
+    )
+
+    if wants_full_run:
+        return await run_campaign_stream(campaign_id=campaign_id, provider=provider)
+
+    async def followup_stream() -> AsyncIterator[str]:
+        t_start = time.perf_counter()
+        yield _sse_event(
+            "agent_phase",
+            {"phase": "media_buyer", "status": "analyzing", "message": "Inspecting telemetry & running simulation...", "elapsed_ms": 0.0},
+        )
+
+        t0 = time.perf_counter()
+        perf = await asyncio.to_thread(query_performance, campaign_id, ["ad_id", "version_id", "market"], True)
+        yield _sse_event(
+            "tool_call",
+            {
+                "step": 1,
+                "tool_name": "query_performance",
+                "arguments": {"campaign_id": campaign_id, "group_by": ["ad_id", "version_id", "market"], "include_immature": True},
+                "output": perf,
+                "output_summary": _summarize_tool_output("query_performance", perf),
+                "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+            },
+        )
+
+        if "click" in msg_low or "creative" in msg_low or "why" in msg_low:
+            t1 = time.perf_counter()
+            creatives = await asyncio.to_thread(inspect_creative_details, campaign_id)
+            yield _sse_event(
+                "tool_call",
+                {
+                    "step": 2,
+                    "tool_name": "inspect_creative_details",
+                    "arguments": {"campaign_id": campaign_id},
+                    "output": creatives,
+                    "output_summary": _summarize_tool_output("inspect_creative_details", creatives),
+                    "duration_ms": round((time.perf_counter() - t1) * 1000, 1),
+                    "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                },
+            )
+
+        t2 = time.perf_counter()
+        result = await asyncio.to_thread(what_if_chat, campaign_id, payload)
+        sim = result.get("simulation")
+        if sim is not None:
+            yield _sse_event(
+                "tool_call",
+                {
+                    "step": 3,
+                    "tool_name": "validate_and_simulate_plan",
+                    "arguments": {"campaign_id": campaign_id, "scenario": msg},
+                    "output": sim,
+                    "output_summary": _summarize_tool_output("validate_and_simulate_plan", sim),
+                    "duration_ms": round((time.perf_counter() - t2) * 1000, 1),
+                    "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                },
+            )
+
+        yield _sse_event(
+            "assistant_reply",
+            {
+                "reply": result["reply"],
+                "updated_plan": result.get("updated_plan"),
+                "simulation": sim,
+                "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+            },
+        )
+        yield _sse_event(
+            "done",
+            {"campaign_id": campaign_id, "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1)},
+        )
+
+    return StreamingResponse(
+        followup_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/api/evals")
 def get_evals() -> dict[str, Any]:
     eval_data = _read_json(RESULTS_PATH)

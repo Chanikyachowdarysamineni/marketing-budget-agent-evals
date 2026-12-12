@@ -1,109 +1,103 @@
-import React, { useEffect, useState, useCallback } from "react";
-import { Search, Sun, Moon } from "lucide-react";
-import CampaignHeader from "./components/CampaignHeader.jsx";
-import AgentStreamLog from "./components/AgentStreamLog.jsx";
-import AllocationView from "./components/AllocationView.jsx";
-import WhatIfChat from "./components/WhatIfChat.jsx";
-import EvalDashboard from "./components/EvalDashboard.jsx";
+import React, { useEffect, useState, useCallback, useRef } from "react";
+import { Search, Sun, Moon, ArrowUp, RotateCcw } from "lucide-react";
+import AgentTurn from "./components/AgentTurn.jsx";
+
+const STARTER_PROMPTS = [
+  "Run full budget allocation and guardrail audit",
+  "Why wasn't the highest-click ad funded?",
+  "What happens if Market 3 finishes maturing at a $22 CPA?",
+  "Re-simulate with +20% budget",
+];
 
 export default function App() {
   const [dark, setDark] = useState(true);
-  const [activeTab, setActiveTab] = useState("studio");
   const [campaigns, setCampaigns] = useState([]);
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState("CAMP_001");
-
   const [details, setDetails] = useState(null);
-  const [streamLog, setStreamLog] = useState([]);
-  const [toolCalls, setToolCalls] = useState([]);
-  const [draftPlan, setDraftPlan] = useState(null);
-  const [auditorCritiques, setAuditorCritiques] = useState([]);
-  const [activePlan, setActivePlan] = useState(null);
-  const [activeSimulation, setActiveSimulation] = useState(null);
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [agentPhase, setAgentPhase] = useState(null);
-  const [completedSteps, setCompletedSteps] = useState([]);
-  const [elapsedMs, setElapsedMs] = useState(null);
 
-  const [evalData, setEvalData] = useState(null);
-  const [baselineData, setBaselineData] = useState(null);
-  const [isRunningEvals, setIsRunningEvals] = useState(false);
+  // Per-campaign conversation threads
+  const [threads, setThreads] = useState({});
+  const [activePlans, setActivePlans] = useState({});
+  const [input, setInput] = useState("");
+  const [isStreaming, setIsStreaming] = useState(false);
+
+  const bottomRef = useRef(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
   }, [dark]);
 
-  const fetchCampaigns = useCallback(async () => {
-    const resp = await fetch("/api/campaigns");
-    const data = await resp.json();
-    setCampaigns(data.campaigns || []);
+  useEffect(() => {
+    fetch("/api/campaigns")
+      .then((r) => r.json())
+      .then((d) => setCampaigns(d.campaigns || []));
   }, []);
 
-  const fetchEvals = useCallback(async () => {
-    const resp = await fetch("/api/evals");
-    const data = await resp.json();
-    setEvalData(data.evals || null);
-    setBaselineData(data.baseline || null);
-  }, []);
-
-  const loadCampaignDetails = useCallback(async (cid) => {
+  const loadDetails = useCallback(async (cid) => {
     const resp = await fetch(`/api/campaigns/${cid}/details`);
     const data = await resp.json();
     setDetails(data);
-    setStreamLog([]);
-    setAgentPhase(null);
-    setElapsedMs(null);
-
-    if (data.trace) {
-      const tcs = data.trace.tool_calls || [];
-      setToolCalls(tcs);
-      setDraftPlan(data.trace.draft_plan || null);
-      setAuditorCritiques(
-        data.trace.auditor_history?.length
-          ? data.trace.auditor_history
-          : data.trace.auditor_critique
-          ? [data.trace.auditor_critique]
-          : []
-      );
-      setActivePlan(data.trace.final_plan || null);
-      setActiveSimulation(data.simulation || null);
-      setCompletedSteps([...tcs.map((t) => t.tool_name), "auditor", "done"]);
-    } else {
-      setToolCalls([]);
-      setDraftPlan(null);
-      setAuditorCritiques([]);
-      setActivePlan(null);
-      setActiveSimulation(null);
-      setCompletedSteps([]);
+    if (data.trace?.final_plan) {
+      setActivePlans((prev) => (prev[cid] ? prev : { ...prev, [cid]: data.trace.final_plan }));
     }
   }, []);
 
   useEffect(() => {
-    fetchCampaigns();
-    fetchEvals();
-  }, [fetchCampaigns, fetchEvals]);
+    if (selectedId) loadDetails(selectedId);
+  }, [selectedId, loadDetails]);
+
+  const currentThread = threads[selectedId] || [];
 
   useEffect(() => {
-    if (selectedId) {
-      loadCampaignDetails(selectedId);
-    }
-  }, [selectedId, loadCampaignDetails]);
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [currentThread.length, isStreaming]);
 
-  const handleRunAgentStream = async () => {
-    if (!selectedId || isStreaming) return;
+  const updateLastAgentTurn = (cid, updater) => {
+    setThreads((prev) => {
+      const list = [...(prev[cid] || [])];
+      const idx = list.length - 1;
+      if (idx >= 0 && list[idx].role === "agent") {
+        list[idx] = updater(list[idx]);
+      }
+      return { ...prev, [cid]: list };
+    });
+  };
+
+  const handleSend = async (promptText) => {
+    const message = (promptText ?? input).trim();
+    if (!message || !selectedId || isStreaming) return;
+
+    const cid = selectedId;
+    setInput("");
     setIsStreaming(true);
-    setStreamLog([]);
-    setToolCalls([]);
-    setDraftPlan(null);
-    setAuditorCritiques([]);
-    setActivePlan(null);
-    setActiveSimulation(null);
-    setCompletedSteps([]);
-    setElapsedMs(0);
-    setAgentPhase({ activeStep: "get_client_brief", message: "Starting agent execution..." });
+
+    const newAgentTurn = {
+      role: "agent",
+      streaming: true,
+      phaseMessage: "Connecting to agent...",
+      elapsedMs: 0,
+      toolCalls: [],
+      draftPlan: null,
+      auditorCritiques: [],
+      finalPlan: null,
+      updatedPlan: null,
+      simulation: null,
+      reply: null,
+    };
+
+    setThreads((prev) => ({
+      ...prev,
+      [cid]: [...(prev[cid] || []), { role: "user", text: message }, newAgentTurn],
+    }));
 
     try {
-      const resp = await fetch(`/api/campaigns/${selectedId}/run`, { method: "POST" });
+      const resp = await fetch(`/api/campaigns/${cid}/interact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message, current_plan: activePlans[cid] || null }),
+      });
+
       const reader = resp.body.getReader();
       const decoder = new TextDecoder("utf-8");
       let buffer = "";
@@ -124,114 +118,93 @@ export default function App() {
           }
           if (!dataStr) continue;
           const parsed = JSON.parse(dataStr);
-          if (parsed.elapsed_ms != null) setElapsedMs(parsed.elapsed_ms);
 
           if (eventName === "agent_phase") {
-            setAgentPhase({
-              activeStep: parsed.phase === "auditor" ? "auditor" : "get_client_brief",
-              message: parsed.message,
-            });
-            setStreamLog((prev) => [
-              ...prev,
-              {
-                elapsed_ms: parsed.elapsed_ms,
-                kind: "phase",
-                tag: parsed.phase,
-                text: parsed.message,
-              },
-            ]);
+            updateLastAgentTurn(cid, (t) => ({
+              ...t,
+              phaseMessage: parsed.message,
+              elapsedMs: parsed.elapsed_ms ?? t.elapsedMs,
+            }));
           } else if (eventName === "tool_call") {
-            setToolCalls((prev) => [...prev, parsed]);
-            setCompletedSteps((prev) => [...new Set([...prev, parsed.tool_name])]);
-            setAgentPhase({
-              activeStep: parsed.tool_name,
-              message: `${parsed.tool_name} (${parsed.duration_ms ?? 0}ms)`,
-            });
-            setStreamLog((prev) => [
-              ...prev,
-              {
-                elapsed_ms: parsed.elapsed_ms,
-                kind: "tool",
-                tag: `tool:${parsed.step}`,
-                text: `${parsed.tool_name} -> ${parsed.output_summary}`,
-              },
-            ]);
+            updateLastAgentTurn(cid, (t) => ({
+              ...t,
+              toolCalls: [...t.toolCalls, parsed],
+              elapsedMs: parsed.elapsed_ms ?? t.elapsedMs,
+            }));
           } else if (eventName === "draft_plan") {
-            setDraftPlan(parsed);
-            setStreamLog((prev) => [
-              ...prev,
-              {
-                elapsed_ms: parsed.elapsed_ms,
-                kind: "phase",
-                tag: "draft",
-                text: `Media Buyer drafted ${(parsed.allocations || []).length} slices`,
-              },
-            ]);
+            updateLastAgentTurn(cid, (t) => ({
+              ...t,
+              draftPlan: parsed,
+              elapsedMs: parsed.elapsed_ms ?? t.elapsedMs,
+            }));
           } else if (eventName === "auditor_critique") {
-            setAuditorCritiques((prev) => [...prev, parsed]);
-            setCompletedSteps((prev) => [...new Set([...prev, "auditor"])]);
-            setStreamLog((prev) => [
-              ...prev,
-              {
-                elapsed_ms: parsed.elapsed_ms,
-                kind: "auditor",
-                ok: parsed.approved,
-                tag: `audit:r${parsed.round}`,
-                text: parsed.approved
-                  ? "Approved — all constraints satisfied"
-                  : `Rejected — ${(parsed.violations || []).join("; ")}`,
-              },
-            ]);
+            updateLastAgentTurn(cid, (t) => ({
+              ...t,
+              auditorCritiques: [...t.auditorCritiques, parsed],
+              elapsedMs: parsed.elapsed_ms ?? t.elapsedMs,
+            }));
           } else if (eventName === "final_plan") {
-            setActivePlan(parsed.final_plan);
-            setActiveSimulation(parsed.simulation);
-            setCompletedSteps((prev) => [...new Set([...prev, "done"])]);
-            setAgentPhase({ activeStep: "done", message: "Plan finalized and validated" });
-            await fetchCampaigns();
+            setActivePlans((prev) => ({ ...prev, [cid]: parsed.final_plan }));
+            updateLastAgentTurn(cid, (t) => ({
+              ...t,
+              finalPlan: parsed.final_plan,
+              simulation: parsed.simulation,
+              elapsedMs: parsed.elapsed_ms ?? t.elapsedMs,
+            }));
+          } else if (eventName === "assistant_reply") {
+            if (parsed.updated_plan) {
+              setActivePlans((prev) => ({ ...prev, [cid]: parsed.updated_plan }));
+            }
+            updateLastAgentTurn(cid, (t) => ({
+              ...t,
+              reply: parsed.reply,
+              updatedPlan: parsed.updated_plan,
+              simulation: parsed.simulation,
+              elapsedMs: parsed.elapsed_ms ?? t.elapsedMs,
+            }));
+          } else if (eventName === "done") {
+            updateLastAgentTurn(cid, (t) => ({
+              ...t,
+              streaming: false,
+              phaseMessage: null,
+              elapsedMs: parsed.elapsed_ms ?? t.elapsedMs,
+            }));
           }
         }
       }
+    } catch (err) {
+      updateLastAgentTurn(cid, (t) => ({
+        ...t,
+        streaming: false,
+        reply: `Request failed: ${err.message}`,
+      }));
     } finally {
+      updateLastAgentTurn(cid, (t) => ({ ...t, streaming: false }));
       setIsStreaming(false);
-    }
-  };
-
-  const handleRunAllEvals = async () => {
-    setIsRunningEvals(true);
-    try {
-      const resp = await fetch("/api/evals/run", { method: "POST" });
-      const data = await resp.json();
-      setEvalData(data.evals);
-      setBaselineData(data.baseline);
-      await fetchCampaigns();
-    } finally {
-      setIsRunningEvals(false);
     }
   };
 
   const filteredCampaigns = campaigns.filter(
     (c) =>
       c.campaign_id.toLowerCase().includes(search.toLowerCase()) ||
-      c.client_name.toLowerCase().includes(search.toLowerCase()) ||
-      c.industry.toLowerCase().includes(search.toLowerCase())
+      c.client_name.toLowerCase().includes(search.toLowerCase())
   );
 
+  const brief = details?.brief;
+
   return (
-    <div className="min-h-screen flex bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
-      {/* Sidebar */}
-      <aside className="w-64 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex flex-col h-screen sticky top-0">
-        <div className="px-3.5 py-3 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center justify-between">
-            <span className="font-mono text-xs font-bold tracking-tight">ADSPEND // WORKBENCH</span>
-            <span className="font-mono text-[10px] text-zinc-500">v2.0</span>
-          </div>
-          <div className="mt-2.5 relative">
+    <div className="h-screen flex bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 overflow-hidden">
+      {/* Compact Left Context Sidebar */}
+      <aside className="w-60 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex flex-col">
+        <div className="p-3 border-b border-zinc-200 dark:border-zinc-800">
+          <div className="font-mono text-xs font-bold tracking-tight">BUDGET AGENT</div>
+          <div className="mt-2 relative">
             <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-2" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter campaigns..."
+              placeholder="Switch campaign..."
               className="w-full pl-8 pr-2.5 py-1 rounded text-xs border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 focus:outline-none focus:border-zinc-500"
             />
           </div>
@@ -239,136 +212,151 @@ export default function App() {
 
         <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
           {filteredCampaigns.map((c) => {
-            const isSelected = c.campaign_id === selectedId && activeTab === "studio";
-            const dotColor =
-              c.eval_passed === true
-                ? "bg-emerald-500"
-                : c.eval_passed === false
-                ? "bg-rose-500"
-                : "bg-zinc-500";
+            const active = c.campaign_id === selectedId;
             return (
               <button
                 key={c.campaign_id}
-                onClick={() => {
-                  setSelectedId(c.campaign_id);
-                  setActiveTab("studio");
-                }}
+                onClick={() => setSelectedId(c.campaign_id)}
                 className={`w-full text-left px-2.5 py-1.5 rounded text-xs transition flex items-center justify-between ${
-                  isSelected
-                    ? "bg-zinc-900 text-white dark:bg-zinc-800 dark:text-white"
-                    : "hover:bg-zinc-100 dark:hover:bg-zinc-900/70 text-zinc-700 dark:text-zinc-300"
+                  active
+                    ? "bg-zinc-900 text-white dark:bg-zinc-800"
+                    : "hover:bg-zinc-100 dark:hover:bg-zinc-900 text-zinc-700 dark:text-zinc-300"
                 }`}
               >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-mono font-semibold text-[11px]">{c.campaign_id}</span>
-                    <span className="text-[10px] opacity-65 truncate">{c.client_name}</span>
-                  </div>
-                </div>
-                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
+                <span className="truncate">
+                  <span className="font-mono text-[11px] font-semibold mr-1.5">{c.campaign_id}</span>
+                  <span className="text-[11px] opacity-75">{c.client_name}</span>
+                </span>
               </button>
             );
           })}
         </div>
       </aside>
 
-      {/* Main Pane */}
-      <main className="flex-1 min-w-0 flex flex-col">
-        <header className="h-11 px-6 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex items-center justify-between sticky top-0 z-10">
-          <div className="flex items-center gap-1">
+      {/* Main Real-Time Agent Conversation Area */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Minimal Active Context Strip */}
+        <header className="h-12 px-5 border-b border-zinc-200 dark:border-zinc-800 bg-white/80 dark:bg-zinc-950/80 backdrop-blur flex items-center justify-between gap-4 shrink-0">
+          {brief ? (
+            <div className="flex items-center gap-3 text-xs font-mono text-zinc-600 dark:text-zinc-400 truncate tabular-nums">
+              <strong className="text-zinc-900 dark:text-zinc-100">{brief.campaign_id}</strong>
+              <span className="font-sans font-medium text-zinc-800 dark:text-zinc-200">{brief.client_name}</span>
+              <span>·</span>
+              <span>${Number(brief.total_budget).toLocaleString()}</span>
+              <span>·</span>
+              <span>{brief.guardrail_metric} &le; {(Number(brief.guardrail_limit) * 100).toFixed(1)}%</span>
+              <span>·</span>
+              <span>{brief.attribution_lag_days}d lag</span>
+            </div>
+          ) : (
+            <div className="text-xs text-zinc-500">Loading campaign context...</div>
+          )}
+
+          <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={() => setActiveTab("studio")}
-              className={`px-3 py-1 rounded text-xs font-medium transition ${
-                activeTab === "studio"
-                  ? "bg-zinc-900 text-white dark:bg-zinc-800 dark:text-white"
-                  : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-              }`}
+              onClick={() => setThreads((prev) => ({ ...prev, [selectedId]: [] }))}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
             >
-              Decision Studio
+              <RotateCcw className="w-3 h-3" />
+              New Chat
             </button>
             <button
-              onClick={() => setActiveTab("evals")}
-              className={`px-3 py-1 rounded text-xs font-medium transition ${
-                activeTab === "evals"
-                  ? "bg-zinc-900 text-white dark:bg-zinc-800 dark:text-white"
-                  : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-              }`}
+              onClick={() => setDark((d) => !d)}
+              className="p-1.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900"
+              title="Toggle theme"
             >
-              Eval Benchmark (30)
+              {dark ? <Sun className="w-3.5 h-3.5 text-zinc-400" /> : <Moon className="w-3.5 h-3.5 text-zinc-700" />}
             </button>
           </div>
-
-          <button
-            onClick={() => setDark((d) => !d)}
-            className="p-1.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition"
-            title="Toggle theme"
-          >
-            {dark ? <Sun className="w-3.5 h-3.5 text-zinc-400" /> : <Moon className="w-3.5 h-3.5 text-zinc-700" />}
-          </button>
         </header>
 
-        {activeTab === "studio" ? (
-          <>
-            <CampaignHeader
-              brief={details?.brief}
-              scenarios={details?.scenarios || []}
-              onRunAgent={handleRunAgentStream}
-              onLoadSavedTrace={() => loadCampaignDetails(selectedId)}
-              isStreaming={isStreaming}
-              hasSavedTrace={!!details?.trace}
-              agentPhase={agentPhase}
-              completedSteps={completedSteps}
-              elapsedMs={elapsedMs}
-            />
+        {/* Scrollable Conversation Thread */}
+        <div className="flex-1 overflow-y-auto px-4 py-6">
+          <div className="max-w-3xl mx-auto space-y-6">
+            {currentThread.length === 0 ? (
+              <div className="pt-16 text-center space-y-5">
+                <div>
+                  <h1 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                    {brief ? `${brief.client_name} (${brief.campaign_id})` : "Marketing Budget Agent"}
+                  </h1>
+                  <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                    Ask the agent to allocate budget, inspect creative hooks, or run a what-if simulation.
+                  </p>
+                </div>
 
-            <div className="p-5 grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-              <div className="xl:col-span-5">
-                <AgentStreamLog
-                  streamLog={streamLog}
-                  toolCalls={toolCalls}
-                  draftPlan={draftPlan}
-                  finalPlan={activePlan}
-                  auditorCritiques={auditorCritiques}
-                  performance={details?.performance || []}
-                  simulation={activeSimulation}
-                  isStreaming={isStreaming}
-                />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-w-xl mx-auto text-left">
+                  {STARTER_PROMPTS.map((sp) => (
+                    <button
+                      key={sp}
+                      onClick={() => handleSend(sp)}
+                      className="px-3.5 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/50 hover:border-zinc-400 dark:hover:border-zinc-600 text-xs text-zinc-700 dark:text-zinc-300 transition"
+                    >
+                      {sp}
+                    </button>
+                  ))}
+                </div>
               </div>
-
-              <div className="xl:col-span-7 space-y-4">
-                <AllocationView
-                  plan={activePlan}
-                  simulation={activeSimulation}
-                  brief={details?.brief}
-                  performance={details?.performance || []}
-                />
-                <WhatIfChat
-                  campaignId={selectedId}
-                  currentPlan={activePlan}
-                  onApplyUpdatedPlan={(updated, sim) => {
-                    setActivePlan(updated);
-                    if (sim) setActiveSimulation(sim);
-                  }}
-                  onResetPlan={() => loadCampaignDetails(selectedId)}
-                />
-              </div>
-            </div>
-          </>
-        ) : (
-          <div className="p-5">
-            <EvalDashboard
-              evalData={evalData}
-              baselineData={baselineData}
-              onSelectCampaign={(cid) => {
-                setSelectedId(cid);
-                setActiveTab("studio");
-              }}
-              onRunAllEvals={handleRunAllEvals}
-              isRunningEvals={isRunningEvals}
-            />
+            ) : (
+              currentThread.map((item, idx) =>
+                item.role === "user" ? (
+                  <div key={idx} className="flex justify-end">
+                    <div className="max-w-[80%] rounded-2xl px-4 py-2 text-sm bg-zinc-900 text-white dark:bg-zinc-800">
+                      {item.text}
+                    </div>
+                  </div>
+                ) : (
+                  <AgentTurn key={idx} turn={item} />
+                )
+              )
+            )}
+            <div ref={bottomRef} />
           </div>
-        )}
-      </main>
+        </div>
+
+        {/* Sticky Prompt Composer */}
+        <div className="px-4 pb-5 pt-2 shrink-0">
+          <div className="max-w-3xl mx-auto">
+            {currentThread.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 mb-2">
+                {STARTER_PROMPTS.slice(1).map((qp) => (
+                  <button
+                    key={qp}
+                    onClick={() => handleSend(qp)}
+                    disabled={isStreaming}
+                    className="font-mono text-[11px] px-2.5 py-0.5 rounded-full border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
+                  >
+                    {qp}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSend();
+              }}
+              className="flex items-center gap-2 rounded-2xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3.5 py-2 shadow-sm focus-within:border-zinc-500"
+            >
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder={`Message Budget Agent for ${selectedId}...`}
+                className="flex-1 bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={isStreaming || !input.trim()}
+                className="p-2 rounded-xl bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 disabled:opacity-30 transition"
+                title="Send"
+              >
+                <ArrowUp className="w-4 h-4" />
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
