@@ -1,22 +1,15 @@
-import React from "react";
-import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  Tooltip,
-  ResponsiveContainer,
-  Cell,
-} from "recharts";
-import { Sparkles, FlaskConical, ShieldAlert, TrendingUp } from "lucide-react";
+import React, { useState } from "react";
+import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from "recharts";
 
-const COLORS = ["#6366f1", "#10b981", "#0ea5e9", "#8b5cf6", "#f59e0b"];
+const COLORS = ["#10b981", "#3b82f6", "#14b8a6", "#64748b", "#a1a1aa"];
 
-export default function AllocationView({ plan, simulation, brief }) {
+export default function AllocationView({ plan, simulation, brief, performance = [] }) {
+  const [subTab, setSubTab] = useState("plan");
+
   if (!plan) {
     return (
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-6 text-center text-sm text-slate-500 dark:text-slate-400">
-        Select a campaign and click <strong>Run Live Agent</strong> or <strong>Load Saved Trace</strong> to view the budget allocation plan.
+      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-6 text-xs text-zinc-500">
+        No decision plan loaded. Click <strong>Run Agent</strong> to execute live.
       </div>
     );
   }
@@ -28,182 +21,212 @@ export default function AllocationView({ plan, simulation, brief }) {
 
   const chartData = [
     ...(plan.allocations || []).map((a) => ({
-      name: `${a.ad_id} (${a.market})`,
+      name: `${a.ad_id} · ${a.market}`,
       amount: Number(a.amount),
       isReserve: false,
     })),
     ...(Number(plan.unallocated_budget) > 0
-      ? [
-          {
-            name: "Unallocated Reserve",
-            amount: Number(plan.unallocated_budget),
-            isReserve: true,
-          },
-        ]
+      ? [{ name: "Unallocated Reserve", amount: Number(plan.unallocated_budget), isReserve: true }]
       : []),
   ];
 
   return (
-    <div className="space-y-4">
-      {/* Budget Split Chart + Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-4 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
-            <TrendingUp className="w-4 h-4 text-emerald-500" />
-            Recommended Budget Allocation
+    <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-hidden">
+      {/* Header + Sub-tabs */}
+      <div className="px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => setSubTab("plan")}
+            className={`px-2.5 py-1 rounded text-xs font-medium transition ${
+              subTab === "plan"
+                ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
+                : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+            }`}
+          >
+            Decision Plan
+          </button>
+          <button
+            onClick={() => setSubTab("telemetry")}
+            className={`px-2.5 py-1 rounded text-xs font-medium transition ${
+              subTab === "telemetry"
+                ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
+                : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+            }`}
+          >
+            Raw Telemetry ({performance.length})
+          </button>
+        </div>
+
+        {simulation && (
+          <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums text-zinc-600 dark:text-zinc-300">
+            <span>
+              BLENDED CPA <strong>${simulation.projected_blended_primary_kpi ?? "—"}</strong>
+            </span>
+            <span>
+              {brief?.guardrail_metric}{" "}
+              <strong>{(Number(simulation.projected_blended_guardrail_rate || 0) * 100).toFixed(2)}%</strong>
+            </span>
           </div>
-          {simulation && (
-            <div className="flex items-center gap-2 text-xs">
-              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
-                Blended CPA: <strong>${simulation.projected_blended_primary_kpi ?? "N/A"}</strong>
-              </span>
-              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
-                Blended {brief?.guardrail_metric}:{" "}
-                <strong>{(Number(simulation.projected_blended_guardrail_rate || 0) * 100).toFixed(2)}%</strong>
-              </span>
+        )}
+      </div>
+
+      {subTab === "plan" ? (
+        <div className="p-4 space-y-4">
+          {/* Chart */}
+          {chartData.length > 0 && (
+            <div className="h-40 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={chartData} layout="vertical" margin={{ left: 10, right: 16 }}>
+                  <XAxis type="number" tick={{ fill: "#71717a", fontSize: 11 }} tickFormatter={(v) => `$${v}`} />
+                  <YAxis type="category" dataKey="name" width={130} tick={{ fill: "#a1a1aa", fontSize: 11 }} />
+                  <Tooltip
+                    formatter={(value) => [`$${Number(value).toLocaleString()}`, "USD"]}
+                    contentStyle={{
+                      backgroundColor: "#09090b",
+                      borderColor: "#27272a",
+                      borderRadius: 6,
+                      fontSize: 12,
+                    }}
+                  />
+                  <Bar dataKey="amount" radius={[0, 4, 4, 0]}>
+                    {chartData.map((entry, idx) => (
+                      <Cell key={entry.name} fill={entry.isReserve ? "#52525b" : COLORS[idx % COLORS.length]} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
             </div>
           )}
-        </div>
 
-        {chartData.length > 0 && (
-          <div className="h-48 w-full mb-4">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData} layout="vertical" margin={{ left: 20, right: 20 }}>
-                <XAxis type="number" tick={{ fill: "#94a3b8", fontSize: 11 }} tickFormatter={(v) => `$${v}`} />
-                <YAxis type="category" dataKey="name" width={130} tick={{ fill: "#cbd5e1", fontSize: 11 }} />
-                <Tooltip
-                  formatter={(value) => [`$${Number(value).toLocaleString()}`, "Budget"]}
-                  contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", borderRadius: 8 }}
-                />
-                <Bar dataKey="amount" radius={[0, 6, 6, 0]}>
-                  {chartData.map((entry, idx) => (
-                    <Cell
-                      key={entry.name}
-                      fill={entry.isReserve ? "#64748b" : COLORS[idx % COLORS.length]}
-                    />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
+          {/* Allocations Table */}
+          {plan.allocations && plan.allocations.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="font-mono text-[11px] text-zinc-500 border-b border-zinc-200 dark:border-zinc-800">
+                  <tr>
+                    <th className="py-2 pr-3">AD</th>
+                    <th className="py-2 pr-3">MKT</th>
+                    <th className="py-2 pr-3">SPEND</th>
+                    <th className="py-2 pr-3">PROJ CPA</th>
+                    <th className="py-2 pr-3">GUARDRAIL</th>
+                    <th className="py-2 pr-3">CONF</th>
+                    <th className="py-2">RATIONALE</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-900">
+                  {plan.allocations.map((a, idx) => {
+                    const li = lineItemsByKey[`${a.ad_id}_${a.version_id}_${a.market}`];
+                    return (
+                      <tr key={`${a.ad_id}-${a.market}-${idx}`} className="align-top">
+                        <td className="py-2 pr-3 font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                          {a.ad_id}/{a.version_id}
+                        </td>
+                        <td className="py-2 pr-3 font-mono">{a.market}</td>
+                        <td className="py-2 pr-3 font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                          ${Number(a.amount).toLocaleString()}
+                        </td>
+                        <td className="py-2 pr-3 font-mono tabular-nums">
+                          {li?.projected_cpa ? `$${li.projected_cpa}` : "—"}
+                          {li?.saturation_warning && (
+                            <span className="ml-1 text-[10px] px-1 rounded bg-amber-500/15 text-amber-500">
+                              +{li.cpa_inflation_pct}%
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 font-mono tabular-nums">
+                          {li ? `${(li.historical_guardrail_rate * 100).toFixed(2)}%` : "—"}
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-[11px]">{li?.confidence_tier ?? "—"}</td>
+                        <td className="py-2 text-zinc-600 dark:text-zinc-300">{a.rationale}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 p-3 font-mono text-xs text-zinc-600 dark:text-zinc-300">
+              $0 deployed — 100% of capital held in unallocated reserve.
+            </div>
+          )}
+
+          {/* Unallocated Reserve + Triggers */}
+          <div className="rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/40 p-3.5 text-xs space-y-2">
+            <div className="flex items-center justify-between font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+              <span>UNALLOCATED RESERVE</span>
+              <span className="tabular-nums">${Number(plan.unallocated_budget || 0).toLocaleString()}</span>
+            </div>
+            <p className="text-zinc-600 dark:text-zinc-300">{plan.unallocated_reason}</p>
+            <div className="pt-1 border-t border-zinc-200 dark:border-zinc-800">
+              <div className="font-mono text-[11px] text-zinc-500 mb-1">RELEASE / PAUSE TRIGGERS</div>
+              <ul className="list-disc list-inside space-y-0.5 text-zinc-700 dark:text-zinc-300">
+                {(plan.plan_change_triggers || []).map((t, i) => (
+                  <li key={i}>{t}</li>
+                ))}
+              </ul>
+            </div>
           </div>
-        )}
 
-        {plan.allocations && plan.allocations.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-                <tr>
-                  <th className="py-2 pr-3">Ad / Ver</th>
-                  <th className="py-2 pr-3">Market</th>
-                  <th className="py-2 pr-3">Spend</th>
-                  <th className="py-2 pr-3">Proj. CPA</th>
-                  <th className="py-2 pr-3">Guardrail</th>
-                  <th className="py-2 pr-3">Conf.</th>
-                  <th className="py-2">Rationale</th>
+          {/* Creative & Test Proposals */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div className="rounded border border-zinc-200 dark:border-zinc-800 p-3 space-y-2">
+              <div className="font-mono text-[11px] font-semibold text-zinc-500">CREATIVE PROPOSALS</div>
+              {(plan.creative_recommendations || []).map((rec, i) => (
+                <div key={i} className="pb-2 last:pb-0 border-b last:border-b-0 border-zinc-100 dark:border-zinc-900">
+                  <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">{rec.target_ad_id}</div>
+                  <div className="text-zinc-600 dark:text-zinc-300 mt-0.5">{rec.proposed_change}</div>
+                </div>
+              ))}
+            </div>
+            <div className="rounded border border-zinc-200 dark:border-zinc-800 p-3 space-y-2">
+              <div className="font-mono text-[11px] font-semibold text-zinc-500">NEXT EXPERIMENTS</div>
+              {(plan.next_tests || []).map((t, i) => (
+                <div key={i} className="pb-2 last:pb-0 border-b last:border-b-0 border-zinc-100 dark:border-zinc-900">
+                  <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">{t.market_or_ad}</div>
+                  <div className="text-zinc-600 dark:text-zinc-300 mt-0.5">{t.test_design}</div>
+                  <div className="text-emerald-600 dark:text-emerald-400 font-mono text-[11px] mt-0.5">
+                    {t.success_metric}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* Raw Telemetry Table */
+        <div className="p-4 overflow-x-auto">
+          <table className="w-full text-xs text-left font-mono tabular-nums">
+            <thead className="text-[11px] text-zinc-500 border-b border-zinc-200 dark:border-zinc-800">
+              <tr>
+                <th className="py-2 pr-3">AD/VER</th>
+                <th className="py-2 pr-3">MKT</th>
+                <th className="py-2 pr-3">AGE</th>
+                <th className="py-2 pr-3">SPEND</th>
+                <th className="py-2 pr-3">CLICKS</th>
+                <th className="py-2 pr-3">CONV</th>
+                <th className="py-2 pr-3">CPA</th>
+                <th className="py-2 pr-3">GUARDRAIL</th>
+                <th className="py-2">CONF</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-900">
+              {performance.map((r, i) => (
+                <tr key={i} className={!r.guardrail_compliant ? "text-rose-500" : !r.is_mature ? "text-amber-500" : ""}>
+                  <td className="py-1.5 pr-3">{r.ad_id}/{r.version_id}</td>
+                  <td className="py-1.5 pr-3">{r.market}</td>
+                  <td className="py-1.5 pr-3">{r.max_days_since_launch}d {!r.is_mature && "(lag)"}</td>
+                  <td className="py-1.5 pr-3">${r.spend}</td>
+                  <td className="py-1.5 pr-3">{r.clicks}</td>
+                  <td className="py-1.5 pr-3">{r.fulfilled_or_qualified}</td>
+                  <td className="py-1.5 pr-3">${r.primary_kpi_value}</td>
+                  <td className="py-1.5 pr-3">{(r.guardrail_rate * 100).toFixed(2)}%</td>
+                  <td className="py-1.5">{r.confidence_tier}</td>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {plan.allocations.map((a, idx) => {
-                  const li = lineItemsByKey[`${a.ad_id}_${a.version_id}_${a.market}`];
-                  return (
-                    <tr key={`${a.ad_id}-${a.market}-${idx}`} className="align-top">
-                      <td className="py-2.5 pr-3 font-mono font-semibold text-indigo-600 dark:text-indigo-300">
-                        {a.ad_id} ({a.version_id})
-                      </td>
-                      <td className="py-2.5 pr-3 font-medium">{a.market}</td>
-                      <td className="py-2.5 pr-3 font-semibold text-emerald-600 dark:text-emerald-400">
-                        ${Number(a.amount).toLocaleString()}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        {li?.projected_cpa ? `$${li.projected_cpa}` : "—"}
-                        {li?.saturation_warning && (
-                          <span className="ml-1 text-[10px] px-1 py-0.5 rounded bg-amber-500/20 text-amber-400">
-                            +{li.cpa_inflation_pct}%
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        {li ? `${(li.historical_guardrail_rate * 100).toFixed(2)}%` : "—"}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        {li?.confidence_tier && (
-                          <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 dark:bg-slate-800">
-                            {li.confidence_tier}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 text-slate-600 dark:text-slate-300">{a.rationale}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="rounded-lg bg-slate-100 dark:bg-slate-800/70 p-3 text-xs text-slate-600 dark:text-slate-300">
-            0% deployed — 100% of budget intentionally held in unallocated reserve.
-          </div>
-        )}
-      </div>
-
-      {/* Unallocated Reserve & Plan Change Triggers */}
-      <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-4">
-        <div className="flex items-center justify-between gap-2 mb-1.5">
-          <div className="flex items-center gap-2 text-sm font-semibold text-indigo-700 dark:text-indigo-200">
-            <ShieldAlert className="w-4 h-4" />
-            Unallocated Reserve: ${Number(plan.unallocated_budget || 0).toLocaleString()}
-          </div>
+              ))}
+            </tbody>
+          </table>
         </div>
-        <p className="text-xs text-slate-700 dark:text-slate-200 mb-3">{plan.unallocated_reason}</p>
-
-        <div className="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-300 mb-1.5">
-          Quantitative Plan Change Triggers
-        </div>
-        <ul className="list-disc list-inside space-y-1 text-xs text-slate-700 dark:text-slate-200">
-          {(plan.plan_change_triggers || []).map((t, i) => (
-            <li key={i}>{t}</li>
-          ))}
-        </ul>
-      </div>
-
-      {/* Creative & Test Recommendations */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-4 shadow-sm">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white mb-2.5">
-            <Sparkles className="w-4 h-4 text-amber-500" />
-            Creative Recommendations
-          </div>
-          <div className="space-y-2.5 text-xs">
-            {(plan.creative_recommendations || []).map((rec, i) => (
-              <div key={i} className="rounded-lg bg-slate-50 dark:bg-slate-800/60 p-2.5 border border-slate-200/70 dark:border-slate-700/60">
-                <div className="font-mono font-semibold text-indigo-600 dark:text-indigo-300">
-                  {rec.target_ad_id}
-                </div>
-                <div className="mt-1 text-slate-700 dark:text-slate-200">{rec.proposed_change}</div>
-                <div className="mt-1 text-slate-500 dark:text-slate-400 italic">{rec.hypothesis}</div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-4 shadow-sm">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white mb-2.5">
-            <FlaskConical className="w-4 h-4 text-sky-500" />
-            Next Controlled Tests
-          </div>
-          <div className="space-y-2.5 text-xs">
-            {(plan.next_tests || []).map((t, i) => (
-              <div key={i} className="rounded-lg bg-slate-50 dark:bg-slate-800/60 p-2.5 border border-slate-200/70 dark:border-slate-700/60">
-                <div className="font-semibold text-sky-600 dark:text-sky-300">{t.market_or_ad}</div>
-                <div className="mt-1 text-slate-700 dark:text-slate-200">{t.test_design}</div>
-                <div className="mt-1 text-emerald-600 dark:text-emerald-400 font-medium">
-                  Success: {t.success_metric}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
+      )}
     </div>
   );
 }

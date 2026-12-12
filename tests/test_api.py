@@ -34,8 +34,17 @@ def test_sse_stream_run_endpoint() -> None:
     assert resp.status_code == 200
     assert "text/event-stream" in resp.headers["content-type"]
     text = resp.text
-    for event_name in ("event: tool_call", "event: draft_plan", "event: auditor_critique", "event: final_plan", "event: done"):
+    for event_name in (
+        "event: agent_phase",
+        "event: tool_call",
+        "event: draft_plan",
+        "event: auditor_critique",
+        "event: final_plan",
+        "event: done",
+    ):
         assert event_name in text
+    assert "duration_ms" in text
+    assert "elapsed_ms" in text
 
 
 def test_what_if_chat_simulations() -> None:

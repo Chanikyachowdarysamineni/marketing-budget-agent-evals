@@ -7,8 +7,9 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from dotenv import load_dotenv
 
@@ -152,12 +153,22 @@ def _log_critic_loop(
     )
 
 
-def _run_openai_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
+def _emit(on_event: Callable[[str, dict[str, Any]], None] | None, event: str, data: dict[str, Any]) -> None:
+    if on_event is not None:
+        on_event(event, data)
+
+
+def _run_openai_react(
+    campaign_id: str,
+    max_steps: int = 8,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> AgentTrajectory:
     """Execute Propose -> Critique -> Finalize loop via OpenAI Chat Completions."""
     from openai import OpenAI
 
     client = OpenAI()
     model = os.getenv("OPENAI_MODEL", "gpt-4o")
+    _emit(on_event, "agent_phase", {"phase": "media_buyer", "status": "started", "message": f"Media Buyer started ({model})"})
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
@@ -186,10 +197,13 @@ def _run_openai_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
                 messages.append(assistant_msg)
                 for tc in msg.tool_calls:
                     args = json.loads(tc.function.arguments or "{}")
+                    t0 = time.perf_counter()
                     output = execute_tool(tc.function.name, args)
+                    dur_ms = round((time.perf_counter() - t0) * 1000, 1)
                     tool_calls_log.append(
                         ToolCallRecord(step=step, tool_name=tc.function.name, arguments=args, output=output)
                     )
+                    _emit(on_event, "tool_call", {"step": step, "tool_name": tc.function.name, "arguments": args, "output": output, "duration_ms": dur_ms})
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(output)})
                 continue
             messages.append(assistant_msg)
@@ -197,11 +211,13 @@ def _run_openai_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
         raise RuntimeError(f"OpenAI agent exceeded {max_steps} steps without a final plan for {campaign_id}.")
 
     draft_plan = _next_plan()
+    _emit(on_event, "draft_plan", draft_plan.model_dump())
     current_plan = draft_plan
     auditor_history: list[AuditorCritique] = []
     revision_count = 0
 
     for round_idx in range(3):
+        _emit(on_event, "agent_phase", {"phase": "auditor", "status": "reviewing", "message": f"Guardrail Auditor reviewing round {round_idx + 1}"})
         sim_payload = [
             {"ad_id": a.ad_id, "version_id": a.version_id, "market": a.market, "allocated_spend": a.amount}
             for a in current_plan.allocations
@@ -226,9 +242,11 @@ def _run_openai_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
         )
         critique = AuditorCritique.model_validate(_extract_json_block(auditor_resp.choices[0].message.content or "{}"))
         auditor_history.append(critique)
+        _emit(on_event, "auditor_critique", {"round": round_idx + 1, "revision_count": revision_count, **critique.model_dump()})
         if critique.approved or round_idx == 2:
             break
         revision_count += 1
+        _emit(on_event, "agent_phase", {"phase": "media_buyer", "status": "revising", "message": f"Media Buyer revising plan (round {revision_count})"})
         messages.append(
             {
                 "role": "user",
@@ -257,12 +275,17 @@ def _run_openai_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
     )
 
 
-def _run_anthropic_react(campaign_id: str, max_steps: int = 8) -> AgentTrajectory:
+def _run_anthropic_react(
+    campaign_id: str,
+    max_steps: int = 8,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> AgentTrajectory:
     """Execute Propose -> Critique -> Finalize loop via Anthropic Messages API."""
     from anthropic import Anthropic
 
     client = Anthropic()
     model = os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-latest")
+    _emit(on_event, "agent_phase", {"phase": "media_buyer", "status": "started", "message": f"Media Buyer started ({model})"})
     anthropic_tools = [
         {
             "name": t["function"]["name"],
@@ -299,10 +322,13 @@ def _run_anthropic_react(campaign_id: str, max_steps: int = 8) -> AgentTrajector
                 tool_results = []
                 for tu in tool_uses:
                     args = dict(tu.input)
+                    t0 = time.perf_counter()
                     output = execute_tool(tu.name, args)
+                    dur_ms = round((time.perf_counter() - t0) * 1000, 1)
                     tool_calls_log.append(
                         ToolCallRecord(step=step, tool_name=tu.name, arguments=args, output=output)
                     )
+                    _emit(on_event, "tool_call", {"step": step, "tool_name": tu.name, "arguments": args, "output": output, "duration_ms": dur_ms})
                     tool_results.append({"type": "tool_result", "tool_use_id": tu.id, "content": json.dumps(output)})
                 messages.append({"role": "user", "content": tool_results})
                 continue
@@ -311,11 +337,13 @@ def _run_anthropic_react(campaign_id: str, max_steps: int = 8) -> AgentTrajector
         raise RuntimeError(f"Anthropic agent exceeded {max_steps} steps without a final plan for {campaign_id}.")
 
     draft_plan = _next_plan()
+    _emit(on_event, "draft_plan", draft_plan.model_dump())
     current_plan = draft_plan
     auditor_history: list[AuditorCritique] = []
     revision_count = 0
 
     for round_idx in range(3):
+        _emit(on_event, "agent_phase", {"phase": "auditor", "status": "reviewing", "message": f"Guardrail Auditor reviewing round {round_idx + 1}"})
         sim_payload = [
             {"ad_id": a.ad_id, "version_id": a.version_id, "market": a.market, "allocated_spend": a.amount}
             for a in current_plan.allocations
@@ -342,9 +370,11 @@ def _run_anthropic_react(campaign_id: str, max_steps: int = 8) -> AgentTrajector
         crit_text = "\n".join(b.text for b in auditor_resp.content if b.type == "text")
         critique = AuditorCritique.model_validate(_extract_json_block(crit_text))
         auditor_history.append(critique)
+        _emit(on_event, "auditor_critique", {"round": round_idx + 1, "revision_count": revision_count, **critique.model_dump()})
         if critique.approved or round_idx == 2:
             break
         revision_count += 1
+        _emit(on_event, "agent_phase", {"phase": "media_buyer", "status": "revising", "message": f"Media Buyer revising plan (round {revision_count})"})
         messages.append(
             {
                 "role": "user",
@@ -570,13 +600,20 @@ def _build_diversified_slices(
     return payload, items
 
 
-def _run_fallback_react(campaign_id: str) -> AgentTrajectory:
+def _run_fallback_react(
+    campaign_id: str,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> AgentTrajectory:
     """Two-agent deterministic Propose -> Critique -> Finalize loop."""
     tool_calls_log: list[ToolCallRecord] = []
+    _emit(on_event, "agent_phase", {"phase": "media_buyer", "status": "started", "message": "Media Buyer retrieving campaign brief & telemetry"})
 
     def call_logged(step: int, name: str, args: dict[str, Any]) -> Any:
+        t0 = time.perf_counter()
         out = execute_tool(name, args)
+        dur_ms = round((time.perf_counter() - t0) * 1000, 1)
         tool_calls_log.append(ToolCallRecord(step=step, tool_name=name, arguments=args, output=out))
+        _emit(on_event, "tool_call", {"step": step, "tool_name": name, "arguments": args, "output": out, "duration_ms": dur_ms})
         return out
 
     brief = call_logged(1, "get_client_brief", {"campaign_id": campaign_id})
@@ -721,18 +758,25 @@ def _run_fallback_react(campaign_id: str) -> AgentTrajectory:
 
     # Step 1: Media Buyer Draft
     draft_plan, draft_sim = _assemble_plan(diversify_ads=False, step_num=4)
+    _emit(on_event, "draft_plan", draft_plan.model_dump())
+
     # Step 2: Guardrail Auditor Critique
+    _emit(on_event, "agent_phase", {"phase": "auditor", "status": "reviewing", "message": "Guardrail Auditor verifying constraints, saturation & sample confidence"})
     critique = _audit_plan_deterministic(draft_plan, brief, perf_rows, draft_sim)
     auditor_history = [critique]
+    _emit(on_event, "auditor_critique", {"round": 1, "revision_count": 0, **critique.model_dump()})
     final_plan = draft_plan
     revision_count = 0
 
     # Step 3: Revision loop (max 2 rounds) if Auditor rejects draft
     if not critique.approved:
         revision_count = 1
+        _emit(on_event, "agent_phase", {"phase": "media_buyer", "status": "revising", "message": "Media Buyer revising plan per Auditor critique"})
         final_plan, revised_sim = _assemble_plan(diversify_ads=True, step_num=5)
+        _emit(on_event, "agent_phase", {"phase": "auditor", "status": "reviewing", "message": "Guardrail Auditor verifying revised allocation"})
         critique = _audit_plan_deterministic(final_plan, brief, perf_rows, revised_sim)
         auditor_history.append(critique)
+        _emit(on_event, "auditor_critique", {"round": 2, "revision_count": revision_count, **critique.model_dump()})
 
     _log_critic_loop(campaign_id, draft_plan, critique, final_plan, revision_count)
     return AgentTrajectory(
@@ -800,20 +844,19 @@ def run_campaign_agent(
     campaign_id: str,
     provider: str = "auto",
     save_trace: bool = True,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> AgentTrajectory:
     """Run the budget allocation agent on one campaign and persist its trajectory."""
-    import sys
-
     chosen = _select_provider(provider)
     try:
         if chosen == "openai":
-            trajectory = _run_openai_react(campaign_id)
+            trajectory = _run_openai_react(campaign_id, on_event=on_event)
         elif chosen == "anthropic":
-            trajectory = _run_anthropic_react(campaign_id)
+            trajectory = _run_anthropic_react(campaign_id, on_event=on_event)
         elif chosen == "baseline":
             trajectory = _run_baseline_react(campaign_id)
         else:
-            trajectory = _run_fallback_react(campaign_id)
+            trajectory = _run_fallback_react(campaign_id, on_event=on_event)
     except Exception as exc:
         if provider != "auto":
             raise
@@ -822,7 +865,8 @@ def run_campaign_agent(
             f"[WARN] {chosen} unavailable ({type(exc).__name__}); falling back to deterministic policy.",
             file=sys.stderr,
         )
-        trajectory = _run_fallback_react(campaign_id)
+        _emit(on_event, "agent_phase", {"phase": "system", "status": "fallback", "message": f"{chosen} unavailable ({type(exc).__name__}); switched to deterministic policy"})
+        trajectory = _run_fallback_react(campaign_id, on_event=on_event)
 
     if save_trace:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)

@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -168,64 +169,75 @@ async def run_campaign_stream(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     async def event_generator() -> AsyncIterator[str]:
-        trajectory = await asyncio.to_thread(run_campaign_agent, campaign_id, provider, True)
-        for tc in trajectory.tool_calls:
-            yield _sse_event(
-                "tool_call",
-                {
-                    "step": tc.step,
-                    "tool_name": tc.tool_name,
-                    "arguments": tc.arguments,
-                    "output": tc.output,
-                    "output_summary": _summarize_tool_output(tc.tool_name, tc.output),
-                },
-            )
-            await asyncio.sleep(0.06)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        t_start = time.perf_counter()
 
-        if trajectory.draft_plan is not None:
-            yield _sse_event("draft_plan", trajectory.draft_plan.model_dump())
-            await asyncio.sleep(0.06)
+        def on_event(ev_name: str, ev_data: dict[str, Any]) -> None:
+            payload = dict(ev_data)
+            payload["elapsed_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+            if ev_name == "tool_call":
+                payload["output_summary"] = _summarize_tool_output(
+                    ev_data.get("tool_name", ""), ev_data.get("output")
+                )
+            loop.call_soon_threadsafe(queue.put_nowait, (ev_name, payload))
 
-        for idx, crit in enumerate(trajectory.auditor_history):
-            yield _sse_event(
-                "auditor_critique",
-                {
-                    "round": idx + 1,
-                    "revision_count": trajectory.revision_count,
-                    **crit.model_dump(),
-                },
-            )
-            await asyncio.sleep(0.06)
+        async def _worker() -> None:
+            try:
+                trajectory = await asyncio.to_thread(
+                    run_campaign_agent, campaign_id, provider, True, on_event
+                )
+                final_dict = trajectory.final_plan.model_dump()
+                sim = _simulate_plan_dict(campaign_id, final_dict)
+                scenario_meta = (_read_json(SCENARIOS_PATH) or {}).get(campaign_id, {})
+                det = run_deterministic_graders(trajectory, scenario_meta=scenario_meta)
+                judge_prov = "fallback" if trajectory.provider == "deterministic_fallback" else provider
+                judge = evaluate_with_judge(trajectory, provider=judge_prov)
+                eval_item = {
+                    "campaign_id": campaign_id,
+                    "scenarios": scenario_meta.get("scenarios", []),
+                    "provider": trajectory.provider,
+                    "allocated_spend": round(sum(a.amount for a in trajectory.final_plan.allocations), 2),
+                    "unallocated_budget": trajectory.final_plan.unallocated_budget,
+                    "deterministic": det,
+                    "llm_judge": judge,
+                    "passed": bool(det["passed"] and judge["passed"]),
+                }
+                await queue.put(
+                    (
+                        "final_plan",
+                        {
+                            "final_plan": final_dict,
+                            "simulation": sim,
+                            "trace": trajectory.model_dump(),
+                            "eval_result": eval_item,
+                            "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                        },
+                    )
+                )
+                await queue.put(
+                    ("done", {"campaign_id": campaign_id, "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1)})
+                )
+            except Exception as exc:
+                await queue.put(("error", {"detail": str(exc)}))
+            finally:
+                await queue.put(("__eof__", {}))
 
-        final_dict = trajectory.final_plan.model_dump()
-        sim = _simulate_plan_dict(campaign_id, final_dict)
-        scenario_meta = (_read_json(SCENARIOS_PATH) or {}).get(campaign_id, {})
-        det = run_deterministic_graders(trajectory, scenario_meta=scenario_meta)
-        judge_prov = "fallback" if trajectory.provider == "deterministic_fallback" else provider
-        judge = evaluate_with_judge(trajectory, provider=judge_prov)
-        eval_item = {
-            "campaign_id": campaign_id,
-            "scenarios": scenario_meta.get("scenarios", []),
-            "provider": trajectory.provider,
-            "allocated_spend": round(sum(a.amount for a in trajectory.final_plan.allocations), 2),
-            "unallocated_budget": trajectory.final_plan.unallocated_budget,
-            "deterministic": det,
-            "llm_judge": judge,
-            "passed": bool(det["passed"] and judge["passed"]),
-        }
+        worker_task = asyncio.create_task(_worker())
+        try:
+            while True:
+                ev_name, ev_data = await queue.get()
+                if ev_name == "__eof__":
+                    break
+                yield _sse_event(ev_name, ev_data)
+        finally:
+            await worker_task
 
-        yield _sse_event(
-            "final_plan",
-            {
-                "final_plan": final_dict,
-                "simulation": sim,
-                "trace": trajectory.model_dump(),
-                "eval_result": eval_item,
-            },
-        )
-        yield _sse_event("done", {"campaign_id": campaign_id})
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/campaigns/{campaign_id}/chat")

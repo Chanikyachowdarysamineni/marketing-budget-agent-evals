@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { RefreshCw, CheckCircle2, XCircle, Filter } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 
 export default function EvalDashboard({
   evalData,
@@ -12,16 +12,14 @@ export default function EvalDashboard({
 
   if (!evalData) {
     return (
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-8 text-center">
-        <p className="text-sm text-slate-500 dark:text-slate-400 mb-3">
-          No evaluation results loaded yet.
-        </p>
+      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-8 text-center">
+        <p className="text-xs text-zinc-500 mb-3">No evaluation results loaded.</p>
         <button
           onClick={onRunAllEvals}
           disabled={isRunningEvals}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
+          className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-semibold bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
         >
-          <RefreshCw className={`w-4 h-4 ${isRunningEvals ? "animate-spin" : ""}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${isRunningEvals ? "animate-spin" : ""}`} />
           Run 30-Campaign Evals
         </button>
       </div>
@@ -46,71 +44,62 @@ export default function EvalDashboard({
   });
 
   return (
-    <div className="space-y-5">
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-4 shadow-sm">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Overall Pass Rate</div>
-          <div className="mt-1 text-2xl font-bold text-emerald-500">
+    <div className="space-y-4">
+      {/* Dense Benchmark Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 border border-zinc-200 dark:border-zinc-800 rounded-lg divide-y lg:divide-y-0 lg:divide-x divide-zinc-200 dark:divide-zinc-800 bg-white dark:bg-zinc-950">
+        <div className="p-4">
+          <div className="font-mono text-[11px] text-zinc-500">OVERALL PASS RATE</div>
+          <div className="mt-1 font-mono text-xl font-bold text-emerald-500 tabular-nums">
             {overallPass}/{total} ({((overallPass / Math.max(total, 1)) * 100).toFixed(1)}%)
           </div>
           {baselineData && (
-            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              vs. Baseline: {baselineData.passed_campaigns}/{baselineData.total_campaigns}
+            <div className="mt-0.5 font-mono text-[11px] text-zinc-500">
+              baseline: {baselineData.passed_campaigns}/{baselineData.total_campaigns}
             </div>
           )}
         </div>
-
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-4 shadow-sm">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Layer 1 Deterministic</div>
-          <div className="mt-1 text-2xl font-bold text-indigo-500">
+        <div className="p-4">
+          <div className="font-mono text-[11px] text-zinc-500">LAYER 1 DETERMINISTIC</div>
+          <div className="mt-1 font-mono text-xl font-bold text-zinc-900 dark:text-zinc-100 tabular-nums">
             {detPass}/{total} ({((detPass / Math.max(total, 1)) * 100).toFixed(1)}%)
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Math, Guardrails, Saturation, Critic
-          </div>
+          <div className="mt-0.5 text-[11px] text-zinc-500">Math, Guardrail, Saturation, Critic</div>
         </div>
-
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-4 shadow-sm">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Layer 2 LLM Judge Avg</div>
-          <div className="mt-1 text-2xl font-bold text-sky-500">{avgJudge.toFixed(2)} / 1.00</div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Claim-to-Evidence & Triggers
+        <div className="p-4">
+          <div className="font-mono text-[11px] text-zinc-500">LAYER 2 JUDGE AVG</div>
+          <div className="mt-1 font-mono text-xl font-bold text-zinc-900 dark:text-zinc-100 tabular-nums">
+            {avgJudge.toFixed(2)} / 1.00
           </div>
+          <div className="mt-0.5 text-[11px] text-zinc-500">Claim-to-Evidence Grounding</div>
         </div>
-
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-4 shadow-sm">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Trap Detection Accuracy</div>
-          <div className="mt-1 text-2xl font-bold text-amber-500">
+        <div className="p-4">
+          <div className="font-mono text-[11px] text-zinc-500">COUNTERFACTUAL TRAPS</div>
+          <div className="mt-1 font-mono text-xl font-bold text-zinc-900 dark:text-zinc-100 tabular-nums">
             {trapPass}/{total} ({((trapPass / Math.max(total, 1)) * 100).toFixed(1)}%)
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Vanity, Guardrail, Lag, Zero-Valid
-          </div>
+          <div className="mt-0.5 text-[11px] text-zinc-500">Vanity, Breach, Lag, Zero-Valid</div>
         </div>
       </div>
 
-      {/* Filter & Actions */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-4 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <Filter className="w-4 h-4 text-slate-400" />
+      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {[
               ["all", "All (30)"],
-              ["passed", "Passed"],
-              ["failed", "Failed"],
-              ["vanity_trap", "Vanity Trap"],
-              ["guardrail_breach", "Guardrail Breach"],
-              ["immature_market", "Immature Market"],
-              ["zero_valid_ad", "Zero-Valid Ad"],
+              ["passed", "Pass"],
+              ["failed", "Fail"],
+              ["vanity_trap", "Vanity"],
+              ["guardrail_breach", "Guardrail"],
+              ["immature_market", "Immature"],
+              ["zero_valid_ad", "Zero-Valid"],
             ].map(([val, label]) => (
               <button
                 key={val}
                 onClick={() => setFilter(val)}
-                className={`text-xs px-2.5 py-1 rounded-full border transition ${
+                className={`font-mono text-[11px] px-2 py-0.5 rounded border transition ${
                   filter === val
-                    ? "bg-indigo-600 text-white border-indigo-600"
-                    : "bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                    ? "bg-zinc-900 text-white border-zinc-900 dark:bg-zinc-100 dark:text-zinc-950 dark:border-zinc-100"
+                    : "border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
                 }`}
               >
                 {label}
@@ -121,79 +110,62 @@ export default function EvalDashboard({
           <button
             onClick={onRunAllEvals}
             disabled={isRunningEvals}
-            className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 transition"
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded text-xs font-semibold bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 disabled:opacity-40"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRunningEvals ? "animate-spin" : ""}`} />
-            {isRunningEvals ? "Running 30 Evals..." : "Re-Run Full Eval Suite"}
+            <RefreshCw className={`w-3 h-3 ${isRunningEvals ? "animate-spin" : ""}`} />
+            {isRunningEvals ? "Running..." : "Re-Run Suite"}
           </button>
         </div>
 
-        {/* 30-Campaign Matrix */}
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+          <table className="w-full text-xs text-left font-mono tabular-nums">
+            <thead className="text-[11px] text-zinc-500 border-b border-zinc-200 dark:border-zinc-800">
               <tr>
-                <th className="py-2 pr-3">Campaign</th>
-                <th className="py-2 pr-3">Scenarios</th>
-                <th className="py-2 pr-3">Allocated</th>
-                <th className="py-2 pr-3">Reserve</th>
-                <th className="py-2 pr-2">Tools</th>
-                <th className="py-2 pr-2">Math</th>
-                <th className="py-2 pr-2">Guardrail</th>
-                <th className="py-2 pr-2">Immature</th>
-                <th className="py-2 pr-2">Saturation</th>
-                <th className="py-2 pr-2">Auditor</th>
-                <th className="py-2 pr-2">Traps</th>
-                <th className="py-2 pr-2">Judge</th>
-                <th className="py-2">Verdict</th>
+                <th className="py-2 px-3">CAMPAIGN</th>
+                <th className="py-2 px-3">SCENARIOS</th>
+                <th className="py-2 px-3">ALLOC</th>
+                <th className="py-2 px-3">RESERVE</th>
+                <th className="py-2 px-2">TOOLS</th>
+                <th className="py-2 px-2">MATH</th>
+                <th className="py-2 px-2">GUARD</th>
+                <th className="py-2 px-2">LAG</th>
+                <th className="py-2 px-2">SAT</th>
+                <th className="py-2 px-2">AUDIT</th>
+                <th className="py-2 px-2">TRAPS</th>
+                <th className="py-2 px-2">JUDGE</th>
+                <th className="py-2 px-3">STATUS</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-900">
               {filtered.map((r) => {
                 const c = r.deterministic?.checks || {};
-                const badge = (ok) => (
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                      ok
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                        : "bg-rose-500/15 text-rose-600 dark:text-rose-300"
-                    }`}
-                  >
-                    {ok ? "PASS" : "FAIL"}
+                const cell = (ok) => (
+                  <span className={ok ? "text-emerald-500" : "text-rose-500 font-bold"}>
+                    {ok ? "OK" : "FAIL"}
                   </span>
                 );
                 return (
                   <tr
                     key={r.campaign_id}
                     onClick={() => onSelectCampaign(r.campaign_id)}
-                    className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60 transition"
+                    className="cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-900/50 transition"
                   >
-                    <td className="py-2.5 pr-3 font-mono font-semibold text-indigo-600 dark:text-indigo-300">
-                      {r.campaign_id}
-                    </td>
-                    <td className="py-2.5 pr-3 text-slate-600 dark:text-slate-300">
-                      {(r.scenarios || []).join(", ")}
-                    </td>
-                    <td className="py-2.5 pr-3">${Number(r.allocated_spend).toLocaleString()}</td>
-                    <td className="py-2.5 pr-3">${Number(r.unallocated_budget).toLocaleString()}</td>
-                    <td className="py-2.5 pr-2">{badge(c.evidence_retrieval?.passed)}</td>
-                    <td className="py-2.5 pr-2">{badge(c.budget_math?.passed)}</td>
-                    <td className="py-2.5 pr-2">{badge(c.guardrail_compliance?.passed)}</td>
-                    <td className="py-2.5 pr-2">{badge(c.immature_market_handling?.passed)}</td>
-                    <td className="py-2.5 pr-2">{badge(c.saturation_awareness?.passed ?? true)}</td>
-                    <td className="py-2.5 pr-2">{badge(c.auditor_trace?.passed ?? true)}</td>
-                    <td className="py-2.5 pr-2">{badge(c.counterfactual_traps?.passed)}</td>
-                    <td className="py-2.5 pr-2 font-mono">{Number(r.llm_judge?.overall_score || 0).toFixed(2)}</td>
-                    <td className="py-2.5">
-                      {r.passed ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-500 font-semibold">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> PASS
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-rose-500 font-semibold">
-                          <XCircle className="w-3.5 h-3.5" /> FAIL
-                        </span>
-                      )}
+                    <td className="py-2 px-3 font-semibold text-zinc-900 dark:text-zinc-100">{r.campaign_id}</td>
+                    <td className="py-2 px-3 text-zinc-500 font-sans">{(r.scenarios || []).join(", ")}</td>
+                    <td className="py-2 px-3">${Number(r.allocated_spend).toLocaleString()}</td>
+                    <td className="py-2 px-3">${Number(r.unallocated_budget).toLocaleString()}</td>
+                    <td className="py-2 px-2">{cell(c.evidence_retrieval?.passed)}</td>
+                    <td className="py-2 px-2">{cell(c.budget_math?.passed)}</td>
+                    <td className="py-2 px-2">{cell(c.guardrail_compliance?.passed)}</td>
+                    <td className="py-2 px-2">{cell(c.immature_market_handling?.passed)}</td>
+                    <td className="py-2 px-2">{cell(c.saturation_awareness?.passed ?? true)}</td>
+                    <td className="py-2 px-2">{cell(c.auditor_trace?.passed ?? true)}</td>
+                    <td className="py-2 px-2">{cell(c.counterfactual_traps?.passed)}</td>
+                    <td className="py-2 px-2">{Number(r.llm_judge?.overall_score || 0).toFixed(2)}</td>
+                    <td className="py-2 px-3">
+                      <span className={r.passed ? "text-emerald-500 font-semibold" : "text-rose-500 font-semibold"}>
+                        {r.passed ? "PASS" : "FAIL"}
+                      </span>
                     </td>
                   </tr>
                 );
