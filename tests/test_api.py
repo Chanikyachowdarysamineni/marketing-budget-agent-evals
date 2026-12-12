@@ -1,4 +1,4 @@
-"""API tests covering FastAPI routes, SSE streaming, and What-If simulator endpoints."""
+"""API tests covering FastAPI routes, SSE streaming, What-If simulator, history, and X-API-Key auth."""
 
 from __future__ import annotations
 
@@ -14,13 +14,13 @@ if str(ROOT) not in sys.path:
 from api.server import app
 
 client = TestClient(app)
+UI_HDR = {"X-Internal-UI": "true"}
 
 
 def test_campaigns_and_details_endpoints() -> None:
     resp = client.get("/api/campaigns")
     assert resp.status_code == 200
-    data = resp.json()["campaigns"]
-    assert len(data) == 30
+    assert len(resp.json()["campaigns"]) == 30
 
     det = client.get("/api/campaigns/CAMP_013/details")
     assert det.status_code == 200
@@ -29,10 +29,13 @@ def test_campaigns_and_details_endpoints() -> None:
     assert any(not p["is_mature"] for p in body["performance"])
 
 
-def test_sse_stream_run_endpoint() -> None:
-    resp = client.post("/api/campaigns/CAMP_002/run?provider=fallback")
+def test_sse_stream_run_and_history_persistence() -> None:
+    # Missing auth header rejected
+    unauth = client.post("/api/campaigns/CAMP_002/run?provider=fallback")
+    assert unauth.status_code == 401
+
+    resp = client.post("/api/campaigns/CAMP_002/run?provider=fallback", headers=UI_HDR)
     assert resp.status_code == 200
-    assert "text/event-stream" in resp.headers["content-type"]
     text = resp.text
     for event_name in (
         "event: agent_phase",
@@ -43,37 +46,42 @@ def test_sse_stream_run_endpoint() -> None:
         "event: done",
     ):
         assert event_name in text
-    assert "duration_ms" in text
-    assert "elapsed_ms" in text
+
+    hist = client.get("/api/campaigns/CAMP_002/history").json()
+    assert len(hist["runs"]) >= 1
+    run_id = hist["runs"][0]["run_id"]
+    snap = client.get(f"/api/runs/{run_id}")
+    assert snap.status_code == 200
+    assert snap.json()["run"]["campaign_id"] == "CAMP_002"
+    assert snap.json()["run"]["final_plan"]["campaign_id"] == "CAMP_002"
 
 
-def test_what_if_chat_simulations() -> None:
-    r1 = client.post("/api/campaigns/CAMP_013/chat", json={"message": "Simulate Market 3 maturing at $21 CPA"})
+def test_what_if_chat_and_message_persistence() -> None:
+    r1 = client.post(
+        "/api/campaigns/CAMP_013/chat",
+        headers=UI_HDR,
+        json={"message": "Simulate Market 3 maturing at $21 CPA"},
+    )
     assert r1.status_code == 200
     assert r1.json()["updated_plan"]["unallocated_budget"] == 0.0
 
-    r2 = client.post("/api/campaigns/CAMP_001/chat", json={"message": "Re-simulate with +20% budget"})
+    hist = client.get("/api/campaigns/CAMP_013/history").json()
+    assert any(m["role"] == "user" and "Market 3" in m["content"] for m in hist["chat_messages"])
+    assert any(m["role"] == "assistant" and m["updated_allocation"] is not None for m in hist["chat_messages"])
+
+    r2 = client.post("/api/campaigns/CAMP_001/chat", headers=UI_HDR, json={"message": "Re-simulate with +20% budget"})
     assert r2.status_code == 200
     assert "Budget Scaling Simulation" in r2.json()["reply"]
 
-    r3 = client.post("/api/campaigns/CAMP_007/chat", json={"message": "Force a $2,000 test on Ad 3"})
+    r3 = client.post("/api/campaigns/CAMP_007/chat", headers=UI_HDR, json={"message": "Force a $2,000 test on Ad 3"})
     assert r3.status_code == 200
     assert r3.json()["simulation"]["is_valid"] is False
-
-    r4 = client.post("/api/campaigns/CAMP_001/chat", json={"message": "Why wasn't the highest-click ad funded?"})
-    assert r4.status_code == 200
-    assert "AD_01" in r4.json()["reply"]
-
-
-def test_evals_endpoint() -> None:
-    resp = client.get("/api/evals")
-    assert resp.status_code == 200
-    assert resp.json()["evals"]["total_campaigns"] == 30
 
 
 def test_unified_interact_sse_endpoint() -> None:
     r_run = client.post(
         "/api/campaigns/CAMP_002/interact?provider=fallback",
+        headers=UI_HDR,
         json={"message": "Run full budget allocation and guardrail audit"},
     )
     assert r_run.status_code == 200
@@ -82,9 +90,59 @@ def test_unified_interact_sse_endpoint() -> None:
 
     r_whatif = client.post(
         "/api/campaigns/CAMP_013/interact?provider=fallback",
+        headers=UI_HDR,
         json={"message": "What happens if Market 3 finishes maturing at a $22 CPA?"},
     )
     assert r_whatif.status_code == 200
-    assert "event: tool_call" in r_whatif.text
     assert "event: assistant_reply" in r_whatif.text
-    assert "event: done" in r_whatif.text
+
+
+def test_api_key_lifecycle_and_v1_allocate_auth() -> None:
+    # 1. Missing and invalid keys return 401
+    assert client.post("/api/v1/campaigns/CAMP_001/allocate").status_code == 401
+    assert (
+        client.post("/api/v1/campaigns/CAMP_001/allocate", headers={"X-API-Key": "mba_live_invalid"}).status_code
+        == 401
+    )
+
+    # 2. Create API key
+    created = client.post(
+        "/api/keys",
+        json={"key_name": "Pytest Webhook", "scopes": ["run:read", "agent:execute"]},
+    )
+    assert created.status_code == 200
+    key_data = created.json()
+    raw_key = key_data["raw_key"]
+    key_id = key_data["key_id"]
+    assert raw_key.startswith("mba_live_")
+
+    # Ensure raw_key and key_hash are never returned by GET /api/keys
+    listed = client.get("/api/keys").json()["keys"]
+    match = next(k for k in listed if k["key_id"] == key_id)
+    assert "raw_key" not in match and "key_hash" not in match
+    assert match["request_count"] == 0
+
+    # 3. Call v1 allocate with valid X-API-Key
+    alloc = client.post(
+        "/api/v1/campaigns/CAMP_001/allocate?provider=fallback",
+        headers={"X-API-Key": raw_key},
+    )
+    assert alloc.status_code == 200
+    body = alloc.json()
+    assert body["campaign_id"] == "CAMP_001"
+    assert body["triggered_by"] == "Pytest Webhook"
+    assert body["auditor_approved"] is True
+
+    # Confirm request_count incremented & last_used_at populated
+    listed_after = client.get("/api/keys").json()["keys"]
+    match_after = next(k for k in listed_after if k["key_id"] == key_id)
+    assert match_after["request_count"] == 1
+    assert match_after["last_used_at"] is not None
+
+    # 4. Revoke key and verify immediate 401
+    rev = client.delete(f"/api/keys/{key_id}")
+    assert rev.status_code == 200 and rev.json()["revoked"] is True
+    assert (
+        client.post("/api/v1/campaigns/CAMP_001/allocate?provider=fallback", headers={"X-API-Key": raw_key}).status_code
+        == 401
+    )

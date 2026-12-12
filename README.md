@@ -32,7 +32,9 @@ flowchart LR
 
 ```text
 ├── api/
-│   └── server.py                # FastAPI backend with SSE live streaming & What-If chat
+│   ├── server.py                # FastAPI backend with SSE streaming, history & v1 allocate API
+│   ├── db_history.py            # SQLite persistence (agent_runs, chat_messages, api_keys)
+│   └── auth.py                  # SHA-256 X-API-Key generation & verification middleware
 ├── frontend/                    # React + Vite + Tailwind + Lucide + Recharts web UI
 ├── app.py                       # Streamlit dashboard to inspect plans, traces & evals
 ├── data/
@@ -118,3 +120,14 @@ flowchart LR
    ```bash
    streamlit run app.py
    ```
+
+## External API Integration & History
+
+The FastAPI backend persists all runs (`agent_runs`), conversations (`chat_messages`), and hashed developer keys (`api_keys`) inside `data/campaigns.db`:
+- **Run History & Snapshots:** View past UI and webhook runs per campaign in the **Run History** drawer (`GET /api/campaigns/{campaign_id}/history` and `GET /api/runs/{run_id}`).
+- **Developer API Keys:** Generate and revoke `mba_live_...` keys (stored only as SHA-256 hashes) from the **Developer API** tab (`POST /api/keys`, `GET /api/keys`, `DELETE /api/keys/{key_id}`).
+- **External Webhook Execution:**
+  ```bash
+  curl -X POST "http://127.0.0.1:8000/api/v1/campaigns/CAMP_001/allocate" \
+    -H "X-API-Key: mba_live_your_secret_key"
+  ```

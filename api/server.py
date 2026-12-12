@@ -10,11 +10,25 @@ import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from api.auth import (
+    create_api_key,
+    list_api_keys,
+    revoke_api_key,
+    verify_api_key,
+    verify_api_or_internal_ui,
+)
+from api.db_history import (
+    get_run_by_id,
+    init_history_tables,
+    list_campaign_history,
+    save_agent_run,
+    save_chat_message,
+)
 from agent.runner import LOGS_DIR, run_campaign_agent
 from agent.schemas import AgentTrajectory
 from agent.tools import (
@@ -46,6 +60,17 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
     current_plan: dict[str, Any] | None = None
+
+
+class CreateKeyRequest(BaseModel):
+    key_name: str
+    scopes: list[str] = ["run:read", "agent:execute"]
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    _ensure_db()
+    init_history_tables()
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -161,6 +186,8 @@ def get_campaign_details(campaign_id: str) -> dict[str, Any]:
 async def run_campaign_stream(
     campaign_id: str,
     provider: str = Query("auto", pattern="^(auto|openai|anthropic|fallback)$"),
+    auth: dict[str, Any] = Depends(verify_api_or_internal_ui),
+    user_prompt: str | None = None,
 ) -> StreamingResponse:
     _ensure_db()
     try:
@@ -188,6 +215,29 @@ async def run_campaign_stream(
                     run_campaign_agent, campaign_id, provider, True, on_event
                 )
                 final_dict = trajectory.final_plan.model_dump()
+                draft_dict = trajectory.draft_plan.model_dump() if trajectory.draft_plan else None
+                critique_dict = trajectory.auditor_critique.model_dump() if trajectory.auditor_critique else None
+                trace_list = [tc.model_dump() for tc in trajectory.tool_calls]
+
+                run_meta = save_agent_run(
+                    campaign_id=campaign_id,
+                    triggered_by=auth["triggered_by"],
+                    draft_plan=draft_dict,
+                    auditor_critique=critique_dict,
+                    final_plan=final_dict,
+                    tool_trace=trace_list,
+                )
+                if user_prompt:
+                    save_chat_message(campaign_id, "user", user_prompt, run_id=run_meta["run_id"])
+                    alloc_sum = sum(float(a.amount) for a in trajectory.final_plan.allocations)
+                    save_chat_message(
+                        campaign_id,
+                        "assistant",
+                        f"Completed run {run_meta['run_id'][:8]}: allocated ${alloc_sum:,.2f}, reserve ${trajectory.final_plan.unallocated_budget:,.2f}.",
+                        run_id=run_meta["run_id"],
+                        updated_allocation=final_dict,
+                    )
+
                 sim = _simulate_plan_dict(campaign_id, final_dict)
                 scenario_meta = (_read_json(SCENARIOS_PATH) or {}).get(campaign_id, {})
                 det = run_deterministic_graders(trajectory, scenario_meta=scenario_meta)
@@ -207,6 +257,9 @@ async def run_campaign_stream(
                     (
                         "final_plan",
                         {
+                            "run_id": run_meta["run_id"],
+                            "triggered_by": run_meta["triggered_by"],
+                            "created_at": run_meta["created_at"],
                             "final_plan": final_dict,
                             "simulation": sim,
                             "trace": trajectory.model_dump(),
@@ -216,7 +269,7 @@ async def run_campaign_stream(
                     )
                 )
                 await queue.put(
-                    ("done", {"campaign_id": campaign_id, "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1)})
+                    ("done", {"campaign_id": campaign_id, "run_id": run_meta["run_id"], "elapsed_ms": round((time.perf_counter() - t_start) * 1000, 1)})
                 )
             except Exception as exc:
                 await queue.put(("error", {"detail": str(exc)}))
@@ -240,8 +293,7 @@ async def run_campaign_stream(
     )
 
 
-@app.post("/api/campaigns/{campaign_id}/chat")
-def what_if_chat(campaign_id: str, payload: ChatRequest) -> dict[str, Any]:
+def _compute_what_if(campaign_id: str, payload: ChatRequest) -> dict[str, Any]:
     """Deterministic what-if scenario simulator and Q&A grounded in tool outputs."""
     _ensure_db()
     try:
@@ -459,11 +511,30 @@ def what_if_chat(campaign_id: str, payload: ChatRequest) -> dict[str, Any]:
     }
 
 
+@app.post("/api/campaigns/{campaign_id}/chat")
+def what_if_chat(
+    campaign_id: str,
+    payload: ChatRequest,
+    auth: dict[str, Any] = Depends(verify_api_or_internal_ui),
+) -> dict[str, Any]:
+    """Run what-if simulation and persist both user and assistant messages."""
+    result = _compute_what_if(campaign_id, payload)
+    save_chat_message(campaign_id, "user", payload.message.strip())
+    save_chat_message(
+        campaign_id,
+        "assistant",
+        result["reply"],
+        updated_allocation=result.get("updated_plan"),
+    )
+    return result
+
+
 @app.post("/api/campaigns/{campaign_id}/interact")
 async def interact_with_agent(
     campaign_id: str,
     payload: ChatRequest,
     provider: str = Query("auto", pattern="^(auto|openai|anthropic|fallback)$"),
+    auth: dict[str, Any] = Depends(verify_api_or_internal_ui),
 ) -> StreamingResponse:
     """Unified real-time SSE agent interaction endpoint for full runs and follow-up what-ifs."""
     _ensure_db()
@@ -484,7 +555,9 @@ async def interact_with_agent(
     )
 
     if wants_full_run:
-        return await run_campaign_stream(campaign_id=campaign_id, provider=provider)
+        return await run_campaign_stream(
+            campaign_id=campaign_id, provider=provider, auth=auth, user_prompt=msg
+        )
 
     async def followup_stream() -> AsyncIterator[str]:
         t_start = time.perf_counter()
@@ -525,7 +598,7 @@ async def interact_with_agent(
             )
 
         t2 = time.perf_counter()
-        result = await asyncio.to_thread(what_if_chat, campaign_id, payload)
+        result = await asyncio.to_thread(what_if_chat, campaign_id, payload, auth)
         sim = result.get("simulation")
         if sim is not None:
             yield _sse_event(
@@ -560,6 +633,80 @@ async def interact_with_agent(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/v1/campaigns/{campaign_id}/allocate")
+def external_allocate(
+    campaign_id: str,
+    provider: str = Query("auto", pattern="^(auto|openai|anthropic|fallback)$"),
+    auth: dict[str, Any] = Depends(verify_api_key),
+) -> dict[str, Any]:
+    """External webhook/script REST endpoint authenticated strictly via X-API-Key."""
+    if "agent:execute" not in auth.get("scopes", []):
+        raise HTTPException(status_code=403, detail="API key lacks 'agent:execute' scope.")
+    _ensure_db()
+    try:
+        get_client_brief(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    trajectory = run_campaign_agent(campaign_id, provider=provider, save_trace=True)
+    final_dict = trajectory.final_plan.model_dump()
+    draft_dict = trajectory.draft_plan.model_dump() if trajectory.draft_plan else None
+    critique_dict = trajectory.auditor_critique.model_dump() if trajectory.auditor_critique else None
+    run_meta = save_agent_run(
+        campaign_id=campaign_id,
+        triggered_by=auth["triggered_by"],
+        draft_plan=draft_dict,
+        auditor_critique=critique_dict,
+        final_plan=final_dict,
+        tool_trace=[tc.model_dump() for tc in trajectory.tool_calls],
+    )
+    return {
+        "run_id": run_meta["run_id"],
+        "campaign_id": campaign_id,
+        "triggered_by": run_meta["triggered_by"],
+        "final_plan": final_dict,
+        "auditor_approved": bool(critique_dict.get("approved")) if critique_dict else True,
+        "created_at": run_meta["created_at"],
+    }
+
+
+@app.get("/api/campaigns/{campaign_id}/history")
+def campaign_history(campaign_id: str) -> dict[str, Any]:
+    _ensure_db()
+    try:
+        get_client_brief(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return list_campaign_history(campaign_id)
+
+
+@app.get("/api/runs/{run_id}")
+def get_historical_run(run_id: str) -> dict[str, Any]:
+    run = get_run_by_id(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    sim = _simulate_plan_dict(run["campaign_id"], run["final_plan"])
+    return {"run": run, "simulation": sim}
+
+
+@app.post("/api/keys")
+def create_key(payload: CreateKeyRequest) -> dict[str, Any]:
+    return create_api_key(payload.key_name, payload.scopes)
+
+
+@app.get("/api/keys")
+def get_keys() -> dict[str, Any]:
+    return {"keys": list_api_keys()}
+
+
+@app.delete("/api/keys/{key_id}")
+def delete_key(key_id: str) -> dict[str, Any]:
+    revoked = revoke_api_key(key_id)
+    if not revoked:
+        raise HTTPException(status_code=404, detail=f"API key not found: {key_id}")
+    return {"key_id": key_id, "revoked": True}
 
 
 @app.get("/api/evals")
