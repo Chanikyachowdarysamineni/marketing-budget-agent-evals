@@ -1,0 +1,19 @@
+# Secrets & local environment
+.env
+*.pem
+*.key
+
+# Generated artifacts & caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+data/campaigns.db
+logs/
+eval_results.json
+eval_baseline.json
+eval_improved.json
+
+# HackerRank challenge checkout (kept local/separate from portfolio repo)
+hackerrank-orchestrate-december26-main/

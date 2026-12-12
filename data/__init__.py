@@ -1,0 +1,1 @@
+"""Synthetic campaign dataset package."""

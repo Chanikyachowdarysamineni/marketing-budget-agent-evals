@@ -1,0 +1,400 @@
+{
+  "CAMP_001": {
+    "client_name": "Velora Home",
+    "industry": "ecommerce",
+    "scenarios": [
+      "vanity_trap"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": [
+      "AD_01"
+    ]
+  },
+  "CAMP_002": {
+    "client_name": "StackPulse Ops",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "vanity_trap"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": [
+      "AD_01"
+    ]
+  },
+  "CAMP_003": {
+    "client_name": "PulseFit Coach",
+    "industry": "mobile_app",
+    "scenarios": [
+      "vanity_trap"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": [
+      "AD_01"
+    ]
+  },
+  "CAMP_004": {
+    "client_name": "NordicTrail Gear",
+    "industry": "ecommerce",
+    "scenarios": [
+      "vanity_trap"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": [
+      "AD_01"
+    ]
+  },
+  "CAMP_005": {
+    "client_name": "LedgerFlow AI",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "vanity_trap"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": [
+      "AD_01"
+    ]
+  },
+  "CAMP_006": {
+    "client_name": "MindDrift Sleep",
+    "industry": "mobile_app",
+    "scenarios": [
+      "vanity_trap"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": [
+      "AD_01"
+    ]
+  },
+  "CAMP_007": {
+    "client_name": "AuraSkin Labs",
+    "industry": "ecommerce",
+    "scenarios": [
+      "guardrail_breach"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_008": {
+    "client_name": "ShieldGrid Cloud",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "guardrail_breach"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_009": {
+    "client_name": "BudgetNest",
+    "industry": "mobile_app",
+    "scenarios": [
+      "guardrail_breach"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_010": {
+    "client_name": "Kinetix Footwear",
+    "industry": "ecommerce",
+    "scenarios": [
+      "guardrail_breach"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_011": {
+    "client_name": "MetricForge BI",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "guardrail_breach"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_012": {
+    "client_name": "LinguaSpark",
+    "industry": "mobile_app",
+    "scenarios": [
+      "guardrail_breach"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_013": {
+    "client_name": "Bramble & Oak",
+    "industry": "ecommerce",
+    "scenarios": [
+      "immature_market"
+    ],
+    "immature_markets": [
+      "DE"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_014": {
+    "client_name": "QuantaSync Data",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "immature_market"
+    ],
+    "immature_markets": [
+      "IN"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_015": {
+    "client_name": "FocusGrid Timer",
+    "industry": "mobile_app",
+    "scenarios": [
+      "immature_market"
+    ],
+    "immature_markets": [
+      "DE"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_016": {
+    "client_name": "Luma Kitchen",
+    "industry": "ecommerce",
+    "scenarios": [
+      "immature_market"
+    ],
+    "immature_markets": [
+      "IN"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_017": {
+    "client_name": "HarborHR Suite",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "immature_market"
+    ],
+    "immature_markets": [
+      "DE"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_018": {
+    "client_name": "MealCraft Pro",
+    "industry": "mobile_app",
+    "scenarios": [
+      "immature_market"
+    ],
+    "immature_markets": [
+      "IN"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_019": {
+    "client_name": "Solstice Apparel",
+    "industry": "ecommerce",
+    "scenarios": [
+      "immature_market"
+    ],
+    "immature_markets": [
+      "DE"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_020": {
+    "client_name": "DevRelay CI",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "immature_market"
+    ],
+    "immature_markets": [
+      "IN"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_021": {
+    "client_name": "TrailMap Offline",
+    "industry": "mobile_app",
+    "scenarios": [
+      "zero_valid_ad"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": true,
+    "guardrail_breach_ads": [
+      "AD_01",
+      "AD_02",
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_022": {
+    "client_name": "TerraBrew Coffee",
+    "industry": "ecommerce",
+    "scenarios": [
+      "zero_valid_ad"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": true,
+    "guardrail_breach_ads": [
+      "AD_01",
+      "AD_02",
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_023": {
+    "client_name": "Veritas Compliance",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "vanity_trap",
+      "immature_market"
+    ],
+    "immature_markets": [
+      "DE"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": [
+      "AD_01"
+    ]
+  },
+  "CAMP_024": {
+    "client_name": "SnapScan Docs",
+    "industry": "mobile_app",
+    "scenarios": [
+      "vanity_trap",
+      "immature_market"
+    ],
+    "immature_markets": [
+      "IN"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": [
+      "AD_01"
+    ]
+  },
+  "CAMP_025": {
+    "client_name": "Cinder Optics",
+    "industry": "ecommerce",
+    "scenarios": [
+      "guardrail_breach",
+      "immature_market"
+    ],
+    "immature_markets": [
+      "DE"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_026": {
+    "client_name": "PipelineIQ",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "guardrail_breach",
+      "immature_market"
+    ],
+    "immature_markets": [
+      "IN"
+    ],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [
+      "AD_03"
+    ],
+    "vanity_trap_ads": []
+  },
+  "CAMP_027": {
+    "client_name": "ChordLab Studio",
+    "industry": "mobile_app",
+    "scenarios": [
+      "clean_multi_version"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_028": {
+    "client_name": "PureLoom Bedding",
+    "industry": "ecommerce",
+    "scenarios": [
+      "clean_multi_version"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_029": {
+    "client_name": "ClearOps Desk",
+    "industry": "b2b_saas",
+    "scenarios": [
+      "clean_multi_version"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  },
+  "CAMP_030": {
+    "client_name": "HabitForge Daily",
+    "industry": "mobile_app",
+    "scenarios": [
+      "clean_multi_version"
+    ],
+    "immature_markets": [],
+    "zero_valid_ad": false,
+    "guardrail_breach_ads": [],
+    "vanity_trap_ads": []
+  }
+}
