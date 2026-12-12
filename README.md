@@ -31,6 +31,9 @@ flowchart LR
 ## Project Structure
 
 ```text
+├── api/
+│   └── server.py                # FastAPI backend with SSE live streaming & What-If chat
+├── frontend/                    # React + Vite + Tailwind + Lucide + Recharts web UI
 ├── app.py                       # Streamlit dashboard to inspect plans, traces & evals
 ├── data/
 │   └── generate_dataset.py      # Deterministic generator for 30 campaigns & edge cases
@@ -44,7 +47,8 @@ flowchart LR
 │   ├── llm_judge.py             # Layer 2 claim-to-evidence & comparison logic evaluator
 │   └── run_evals.py             # Batch runner across all 30 campaigns
 ├── tests/
-│   └── test_pipeline.py         # Pytest unit & integration tests
+│   ├── test_pipeline.py         # Pytest unit & integration tests
+│   └── test_api.py              # FastAPI SSE streaming & What-If simulator tests
 ├── .github/
 │   └── workflows/evals.yml      # Automated CI/CD eval gate (>= 90% deterministic pass rate)
 └── requirements.txt
@@ -94,8 +98,23 @@ flowchart LR
    python -m evals.run_evals
    ```
 
-5. **Run unit tests and launch the interactive Streamlit dashboard:**
+5. **Run unit & API tests:**
    ```bash
-   pytest -v tests/test_pipeline.py
+   pytest -v tests/
+   ```
+
+6. **Launch the Full-Stack React + FastAPI Studio (two terminals):**
+   - **Terminal 1 — FastAPI Backend (`http://localhost:8000`):**
+     ```bash
+     uvicorn api.server:app --reload --port 8000
+     ```
+   - **Terminal 2 — React + Vite Frontend (`http://localhost:5173`):**
+     ```bash
+     cd frontend && npm install && npm run dev
+     ```
+   - **How the Web Studio connects to the agent:** `POST /api/campaigns/{campaign_id}/run` executes `run_campaign_agent` and streams `tool_call`, `draft_plan`, `auditor_critique`, and `final_plan` events over Server-Sent Events (SSE), while `POST /api/campaigns/{campaign_id}/chat` routes "what-if" scenarios (market maturity, forced spend overrides, budget scaling) directly through `query_performance`, `inspect_creative_details`, and `validate_and_simulate_plan` ($\alpha = 0.18$).
+
+7. **Alternative: Launch the single-file Streamlit dashboard:**
+   ```bash
    streamlit run app.py
    ```

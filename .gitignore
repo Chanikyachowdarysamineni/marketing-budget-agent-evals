@@ -9,6 +9,8 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+frontend/node_modules/
+frontend/dist/
 data/campaigns.db
 logs/
 eval_results.json

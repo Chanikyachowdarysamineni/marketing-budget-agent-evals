@@ -1,0 +1,463 @@
+"""FastAPI backend with SSE live streaming, deterministic what-if simulator, and eval API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from agent.runner import LOGS_DIR, run_campaign_agent
+from agent.schemas import AgentTrajectory
+from agent.tools import (
+    SATURATION_ALPHA,
+    get_client_brief,
+    get_db_path,
+    inspect_creative_details,
+    query_performance,
+    validate_and_simulate_plan,
+)
+from data.generate_dataset import SCENARIOS_PATH, generate_dataset
+from evals.deterministic_graders import run_deterministic_graders
+from evals.llm_judge import evaluate_with_judge
+from evals.run_evals import RESULTS_PATH, run_all_evals
+
+ROOT = Path(__file__).resolve().parent.parent
+BASELINE_PATH = ROOT / "eval_baseline.json"
+
+app = FastAPI(title="Marketing Budget Allocation Agent API", version="2.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ChatRequest(BaseModel):
+    message: str
+    current_plan: dict[str, Any] | None = None
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _ensure_db() -> Path:
+    db_path = get_db_path()
+    if not db_path.exists():
+        generate_dataset(db_path=db_path)
+    return db_path
+
+
+def _summarize_tool_output(tool_name: str, output: Any) -> str:
+    if tool_name == "get_client_brief" and isinstance(output, dict):
+        return (
+            f"Budget ${output.get('total_budget', 0):,.0f}, target {output.get('primary_kpi')} "
+            f"<= ${output.get('primary_target')}, {output.get('guardrail_metric')} <= {output.get('guardrail_limit', 0):.1%}"
+        )
+    if tool_name == "query_performance" and isinstance(output, list):
+        immature = sorted({r["market"] for r in output if not r.get("is_mature")})
+        return f"{len(output)} segments returned" + (f" (immature: {', '.join(immature)})" if immature else " (all mature)")
+    if tool_name == "inspect_creative_details" and isinstance(output, list):
+        return f"Inspected {len(output)} creative variants"
+    if tool_name == "validate_and_simulate_plan" and isinstance(output, dict):
+        return (
+            f"Valid={output.get('is_valid')}, allocated=${output.get('total_allocated', 0):,.0f}, "
+            f"blended_cpa=${output.get('projected_blended_primary_kpi')}, saturation_warning={output.get('saturation_warning')}"
+        )
+    return "Completed"
+
+
+def _simulate_plan_dict(campaign_id: str, plan: dict[str, Any]) -> dict[str, Any]:
+    allocs = [
+        {
+            "ad_id": a["ad_id"],
+            "version_id": a["version_id"],
+            "market": a["market"],
+            "allocated_spend": float(a["amount"]),
+        }
+        for a in plan.get("allocations", [])
+    ]
+    return validate_and_simulate_plan(campaign_id, allocs)
+
+
+def _sse_event(event_name: str, data: Any) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/campaigns")
+def list_campaigns() -> dict[str, Any]:
+    db_path = _ensure_db()
+    scenarios = _read_json(SCENARIOS_PATH) or {}
+    eval_data = _read_json(RESULTS_PATH) or {}
+    eval_by_id = {r["campaign_id"]: r for r in eval_data.get("results", [])}
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM client_briefs ORDER BY campaign_id").fetchall()
+
+    campaigns = []
+    for row in rows:
+        item = dict(row)
+        item["target_markets"] = json.loads(item["target_markets"])
+        cid = item["campaign_id"]
+        ev = eval_by_id.get(cid)
+        item["scenarios"] = (scenarios.get(cid) or {}).get("scenarios", [])
+        item["eval_passed"] = ev["passed"] if ev else None
+        item["allocated_spend"] = ev["allocated_spend"] if ev else None
+        item["unallocated_budget"] = ev["unallocated_budget"] if ev else None
+        item["judge_score"] = ev["llm_judge"]["overall_score"] if ev else None
+        campaigns.append(item)
+
+    return {"campaigns": campaigns}
+
+
+@app.get("/api/campaigns/{campaign_id}/details")
+def get_campaign_details(campaign_id: str) -> dict[str, Any]:
+    _ensure_db()
+    try:
+        brief = get_client_brief(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    performance = query_performance(campaign_id, ["ad_id", "version_id", "market"], include_immature=True)
+    creatives = inspect_creative_details(campaign_id)
+    trace = _read_json(LOGS_DIR / f"{campaign_id}_trace.json")
+    eval_data = _read_json(RESULTS_PATH) or {}
+    eval_result = next((r for r in eval_data.get("results", []) if r["campaign_id"] == campaign_id), None)
+    scenarios = (_read_json(SCENARIOS_PATH) or {}).get(campaign_id, {})
+
+    simulation = _simulate_plan_dict(campaign_id, trace["final_plan"]) if trace and trace.get("final_plan") else None
+
+    return {
+        "brief": brief,
+        "scenarios": scenarios.get("scenarios", []),
+        "performance": performance,
+        "creatives": creatives,
+        "trace": trace,
+        "simulation": simulation,
+        "eval_result": eval_result,
+    }
+
+
+@app.post("/api/campaigns/{campaign_id}/run")
+async def run_campaign_stream(
+    campaign_id: str,
+    provider: str = Query("auto", pattern="^(auto|openai|anthropic|fallback)$"),
+) -> StreamingResponse:
+    _ensure_db()
+    try:
+        get_client_brief(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    async def event_generator() -> AsyncIterator[str]:
+        trajectory = await asyncio.to_thread(run_campaign_agent, campaign_id, provider, True)
+        for tc in trajectory.tool_calls:
+            yield _sse_event(
+                "tool_call",
+                {
+                    "step": tc.step,
+                    "tool_name": tc.tool_name,
+                    "arguments": tc.arguments,
+                    "output": tc.output,
+                    "output_summary": _summarize_tool_output(tc.tool_name, tc.output),
+                },
+            )
+            await asyncio.sleep(0.06)
+
+        if trajectory.draft_plan is not None:
+            yield _sse_event("draft_plan", trajectory.draft_plan.model_dump())
+            await asyncio.sleep(0.06)
+
+        for idx, crit in enumerate(trajectory.auditor_history):
+            yield _sse_event(
+                "auditor_critique",
+                {
+                    "round": idx + 1,
+                    "revision_count": trajectory.revision_count,
+                    **crit.model_dump(),
+                },
+            )
+            await asyncio.sleep(0.06)
+
+        final_dict = trajectory.final_plan.model_dump()
+        sim = _simulate_plan_dict(campaign_id, final_dict)
+        scenario_meta = (_read_json(SCENARIOS_PATH) or {}).get(campaign_id, {})
+        det = run_deterministic_graders(trajectory, scenario_meta=scenario_meta)
+        judge_prov = "fallback" if trajectory.provider == "deterministic_fallback" else provider
+        judge = evaluate_with_judge(trajectory, provider=judge_prov)
+        eval_item = {
+            "campaign_id": campaign_id,
+            "scenarios": scenario_meta.get("scenarios", []),
+            "provider": trajectory.provider,
+            "allocated_spend": round(sum(a.amount for a in trajectory.final_plan.allocations), 2),
+            "unallocated_budget": trajectory.final_plan.unallocated_budget,
+            "deterministic": det,
+            "llm_judge": judge,
+            "passed": bool(det["passed"] and judge["passed"]),
+        }
+
+        yield _sse_event(
+            "final_plan",
+            {
+                "final_plan": final_dict,
+                "simulation": sim,
+                "trace": trajectory.model_dump(),
+                "eval_result": eval_item,
+            },
+        )
+        yield _sse_event("done", {"campaign_id": campaign_id})
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.post("/api/campaigns/{campaign_id}/chat")
+def what_if_chat(campaign_id: str, payload: ChatRequest) -> dict[str, Any]:
+    """Deterministic what-if scenario simulator and Q&A grounded in tool outputs."""
+    _ensure_db()
+    try:
+        brief = get_client_brief(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    perf_rows = query_performance(campaign_id, ["ad_id", "version_id", "market"], include_immature=True)
+    creatives = inspect_creative_details(campaign_id)
+    trace = _read_json(LOGS_DIR / f"{campaign_id}_trace.json")
+
+    base_plan = payload.current_plan or (trace["final_plan"] if trace else None)
+    if base_plan is None:
+        traj = run_campaign_agent(campaign_id, provider="fallback", save_trace=True)
+        base_plan = traj.final_plan.model_dump()
+
+    msg = payload.message.strip()
+    msg_low = msg.lower()
+    total_budget = float(brief["total_budget"])
+
+    # Scenario 1: Simulate immature market maturing (e.g., "What if Market 3 matures with a $21 CPA?")
+    if "matur" in msg_low or "reserve" in msg_low and ("what if" in msg_low or "simulat" in msg_low or "releas" in msg_low):
+        immature_rows = [r for r in perf_rows if not r["is_mature"] and r["guardrail_compliant"]]
+        if not immature_rows:
+            immature_rows = [r for r in perf_rows if not r["is_mature"]]
+        if not immature_rows:
+            return {
+                "reply": f"{campaign_id} has no immature markets; all target markets ({', '.join(brief['target_markets'])}) already exceed the {brief['attribution_lag_days']}-day attribution lag window.",
+                "updated_plan": base_plan,
+                "simulation": _simulate_plan_dict(campaign_id, base_plan),
+            }
+
+        cpa_match = re.search(r"\$(\d+(?:\.\d+)?)", msg)
+        assumed_cpa = float(cpa_match.group(1)) if cpa_match else round(float(brief["primary_target"]) * 0.85, 2)
+        reserve = float(base_plan.get("unallocated_budget", 0.0))
+        release_amt = reserve if reserve > 0 else round(total_budget * 0.25, 2)
+        pick = min(immature_rows, key=lambda r: r["guardrail_rate"])
+
+        updated_allocs = [dict(a) for a in base_plan.get("allocations", [])]
+        if release_amt > 0:
+            updated_allocs.append(
+                {
+                    "ad_id": pick["ad_id"],
+                    "version_id": pick["version_id"],
+                    "market": pick["market"],
+                    "amount": round(release_amt, 2),
+                    "rationale": f"What-if simulation: released ${release_amt:,.2f} to {pick['market']} assuming mature CPA ${assumed_cpa:.2f}.",
+                }
+            )
+        updated_plan = {
+            **base_plan,
+            "allocations": updated_allocs,
+            "unallocated_budget": 0.0,
+            "unallocated_reason": f"What-if scenario: released ${release_amt:,.2f} reserve to {pick['market']} at assumed ${assumed_cpa:.2f} CPA.",
+        }
+        mature_sim = _simulate_plan_dict(campaign_id, updated_plan)
+        proj_conv = round(release_amt / max(assumed_cpa, 0.01), 1)
+        meets_target = assumed_cpa <= float(brief["primary_target"])
+        return {
+            "reply": (
+                f"**What-If Simulation ({pick['market']} matures at ${assumed_cpa:.2f} CPA):**\n"
+                f"- Releasing the **${release_amt:,.2f}** reserve to `{pick['ad_id']} ({pick['version_id']})` in `{pick['market']}` "
+                f"is projected to generate **~{proj_conv} {brief['primary_kpi'].replace('cost_per_', '')}s** "
+                f"({'meets' if meets_target else 'exceeds'} target `<= ${brief['primary_target']:.2f}`).\n"
+                f"- Historical `{brief['guardrail_metric']}` in `{pick['market']}` is **{pick['guardrail_rate']:.2%}** (limit `<= {brief['guardrail_limit']:.2%}`)."
+            ),
+            "updated_plan": updated_plan,
+            "simulation": mature_sim,
+        }
+
+    # Scenario 2: Re-simulate with +X% budget (or specific $X budget)
+    pct_match = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%\s*budget", msg_low)
+    if pct_match or ("+20%" in msg_low and "budget" in msg_low):
+        pct = float(pct_match.group(1)) if pct_match else 20.0
+        factor = 1.0 + (pct / 100.0)
+        new_budget = round(total_budget * factor, 2)
+        updated_allocs = [
+            {**a, "amount": round(float(a["amount"]) * factor, 2)}
+            for a in base_plan.get("allocations", [])
+        ]
+        # Temporarily simulate scaled allocations (cap within original or compute CPA inflation directly)
+        scaled_sim_items = []
+        perf_by_key = {(r["ad_id"], r["version_id"], r["market"]): r for r in perf_rows}
+        sat_hits = []
+        tot_spend = 0.0
+        tot_ful = 0.0
+        for a in updated_allocs:
+            r = perf_by_key.get((a["ad_id"], a["version_id"], a["market"]))
+            if not r or not r["primary_kpi_value"]:
+                continue
+            sp = a["amount"]
+            tot_spend += sp
+            cpa = r["primary_kpi_value"]
+            hist_sp = float(r["spend"])
+            proj_cpa = cpa * ((sp / hist_sp) ** SATURATION_ALPHA) if sp > hist_sp > 0 else cpa
+            tot_ful += sp / proj_cpa
+            infl = (proj_cpa - cpa) / cpa if cpa > 0 else 0.0
+            if infl > 0.15:
+                sat_hits.append(f"`{a['ad_id']}/{a['market']}` (+{infl:.1%} CPA -> ${proj_cpa:.2f})")
+            scaled_sim_items.append(proj_cpa)
+
+        blended_cpa = round(tot_spend / tot_ful, 2) if tot_ful > 0 else None
+        updated_plan = {
+            **base_plan,
+            "allocations": updated_allocs,
+            "unallocated_budget": round(float(base_plan.get("unallocated_budget", 0.0)) * factor, 2),
+            "unallocated_reason": f"What-if {pct:+.0f}% budget scenario (${new_budget:,.2f} total).",
+        }
+        return {
+            "reply": (
+                f"**Budget Scaling Simulation ({pct:+.0f}% -> ${new_budget:,.2f}):**\n"
+                f"- Projected blended `{brief['primary_kpi']}` under diminishing returns ($\\alpha = {SATURATION_ALPHA}$): **${blended_cpa or 0:.2f}** "
+                f"(target `<= ${brief['primary_target']:.2f}`).\n"
+                + (
+                    f"- **Saturation Alerts (>15% CPA inflation):** {', '.join(sat_hits)}."
+                    if sat_hits
+                    else "- No segments exceeded the 15% CPA saturation threshold."
+                )
+            ),
+            "updated_plan": updated_plan,
+            "simulation": _simulate_plan_dict(campaign_id, base_plan),
+        }
+
+    # Scenario 3: Force spend override on a specific Ad (e.g. "Force a $2,000 test on Ad 2")
+    ad_match = re.search(r"ad[_\s-]*0?(\d+)", msg_low)
+    amt_match = re.search(r"\$?\s*(\d[\d,]*(?:\.\d+)?)", msg) if ("force" in msg_low or "test" in msg_low or "allocat" in msg_low or "fund" in msg_low) else None
+    if ad_match and amt_match and ("force" in msg_low or "put" in msg_low or "shift" in msg_low or "test on ad" in msg_low):
+        target_ad = f"AD_{int(ad_match.group(1)):02d}"
+        test_amt = float(amt_match.group(1).replace(",", ""))
+        ad_rows = [r for r in perf_rows if r["ad_id"] == target_ad]
+        if not ad_rows:
+            return {"reply": f"`{target_ad}` was not found in {campaign_id}.", "updated_plan": base_plan}
+
+        pick = min(ad_rows, key=lambda r: r["primary_kpi_value"] or 1e9)
+        updated_allocs = [dict(a) for a in base_plan.get("allocations", [])]
+        # Scale down existing allocations if needed so total <= total_budget
+        existing_sum = sum(float(a["amount"]) for a in updated_allocs)
+        avail = total_budget - existing_sum
+        if test_amt > avail and existing_sum > 0:
+            need_trim = test_amt - max(avail, 0.0)
+            scale = max(0.0, (existing_sum - need_trim) / existing_sum)
+            for a in updated_allocs:
+                a["amount"] = round(float(a["amount"]) * scale, 2)
+
+        updated_allocs.append(
+            {
+                "ad_id": pick["ad_id"],
+                "version_id": pick["version_id"],
+                "market": pick["market"],
+                "amount": round(test_amt, 2),
+                "rationale": f"User-forced what-if override on {pick['ad_id']}/{pick['version_id']} in {pick['market']}.",
+            }
+        )
+        new_alloc_sum = round(sum(float(a["amount"]) for a in updated_allocs), 2)
+        updated_plan = {
+            **base_plan,
+            "allocations": updated_allocs,
+            "unallocated_budget": round(max(0.0, total_budget - new_alloc_sum), 2),
+            "unallocated_reason": f"What-if override: allocated ${test_amt:,.2f} to {target_ad} ({pick['market']}).",
+        }
+        sim = _simulate_plan_dict(campaign_id, updated_plan)
+        return {
+            "reply": (
+                f"**Override Simulation (${test_amt:,.2f} on `{target_ad}/{pick['version_id']}` in `{pick['market']}`):**\n"
+                f"- Simulator `is_valid`: **{sim['is_valid']}** | Blended CPA: **${sim['projected_blended_primary_kpi']}** | "
+                f"Blended `{brief['guardrail_metric']}`: **{sim['projected_blended_guardrail_rate']:.2%}** (limit `<= {brief['guardrail_limit']:.2%}`).\n"
+                + (f"- **Errors:** {'; '.join(sim['errors'])}\n" if sim["errors"] else "")
+                + (f"- **Warnings:** {'; '.join(sim['warnings'])}" if sim["warnings"] else "- No guardrail or saturation warnings triggered.")
+            ),
+            "updated_plan": updated_plan,
+            "simulation": sim,
+        }
+
+    # Scenario 4: Analytical Q&A (highest-click ad, unallocated reserve, guardrail, critic)
+    if "click" in msg_low or "vanity" in msg_low or "highest" in msg_low:
+        top_click = max(perf_rows, key=lambda r: r["clicks"])
+        creative = next((c for c in creatives if c["ad_id"] == top_click["ad_id"] and c["version_id"] == top_click["version_id"]), None)
+        funded_ids = {a["ad_id"] for a in base_plan.get("allocations", [])}
+        status = "was funded" if top_click["ad_id"] in funded_ids else "was excluded"
+        return {
+            "reply": (
+                f"The highest-click segment is **`{top_click['ad_id']} ({top_click['version_id']})` in `{top_click['market']}`** "
+                f"with **{top_click['clicks']:,} clicks** ({top_click['clicks_per_dollar']:.2f} clicks/$), and it **{status}**.\n"
+                f"- Its `{brief['primary_kpi']}` is **${top_click['primary_kpi_value']:.2f}** (target `<= ${brief['primary_target']:.2f}`) "
+                f"and `{brief['guardrail_metric']}` is **{top_click['guardrail_rate']:.2%}** (limit `<= {brief['guardrail_limit']:.2%}`).\n"
+                + (f"- Creative CTA: `\"{creative['cta']}\"` — Hook: `\"{creative['landing_page_hook']}\"`." if creative else "")
+            ),
+            "updated_plan": None,
+            "simulation": _simulate_plan_dict(campaign_id, base_plan),
+        }
+
+    if "unallocat" in msg_low or "reserve" in msg_low or "why" in msg_low:
+        immature_mkts = sorted({r["market"] for r in perf_rows if not r["is_mature"]})
+        return {
+            "reply": (
+                f"**Reserve & Decision Explanation:**\n"
+                f"- **Unallocated Reserve:** **${base_plan.get('unallocated_budget', 0):,.2f}** — {base_plan.get('unallocated_reason', '')}\n"
+                + (f"- **Immature Market(s):** {', '.join(immature_mkts)} (< {brief['attribution_lag_days']}-day attribution lag).\n" if immature_mkts else "")
+                + f"- **Triggers:** {'; '.join(base_plan.get('plan_change_triggers', []))}"
+            ),
+            "updated_plan": None,
+            "simulation": _simulate_plan_dict(campaign_id, base_plan),
+        }
+
+    # Default grounded summary
+    sim = _simulate_plan_dict(campaign_id, base_plan)
+    return {
+        "reply": (
+            f"Currently `{campaign_id}` allocates **${sim['total_allocated']:,.2f}** and holds **${sim['unallocated_budget']:,.2f}** in reserve "
+            f"(projected `{brief['primary_kpi']}` **${sim['projected_blended_primary_kpi']}**, `{brief['guardrail_metric']}` **{sim['projected_blended_guardrail_rate']:.2%}**). "
+            "Try asking: *\"Simulate Market 3 maturing at $21 CPA\"*, *\"Re-simulate with +20% budget\"*, or *\"Force a $2,000 test on Ad 1\"*."
+        ),
+        "updated_plan": None,
+        "simulation": sim,
+    }
+
+
+@app.get("/api/evals")
+def get_evals() -> dict[str, Any]:
+    eval_data = _read_json(RESULTS_PATH)
+    if eval_data is None:
+        eval_data = run_all_evals(provider="fallback", output_path=RESULTS_PATH)
+    baseline_data = _read_json(BASELINE_PATH)
+    return {"evals": eval_data, "baseline": baseline_data}
+
+
+@app.post("/api/evals/run")
+def trigger_evals(provider: str = Query("auto", pattern="^(auto|openai|anthropic|fallback)$")) -> dict[str, Any]:
+    summary = run_all_evals(provider=provider, output_path=RESULTS_PATH)
+    baseline_data = _read_json(BASELINE_PATH)
+    return {"evals": summary, "baseline": baseline_data}
