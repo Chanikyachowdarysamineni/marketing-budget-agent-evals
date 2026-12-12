@@ -8,6 +8,13 @@ A production-structured AI decision-making agent and 3-layer evaluation harness 
 - **Edge-Case Resilience:** Built and tested against 4 real-world performance marketing traps (vanity clicks, guardrail breaches, attribution lag, and zero-valid-ad campaigns).
 - **3-Layer Evaluation Pipeline (`evals/`):** Automated grading across deterministic code checks (budget conservation, guardrail compliance, tool coverage), LLM-as-a-Judge / rubric claim verification, and counterfactual stress tests.
 
+## v2 Architecture Upgrades
+
+- **Diminishing Returns Curve ($\alpha = 0.18$):** `validate_and_simulate_plan` models ad-auction saturation via $\text{Projected\_CPA} = \text{Historical\_CPA} \times (\text{Allocated\_Spend} / \text{Historical\_Spend})^{0.18}$ when scaling above historical spend, flagging `saturation_warning: true` whenever marginal CPA inflates by $>15\%$.
+- **Sample-Size Confidence Tiers:** `query_performance` and `validate_and_simulate_plan` score every segment as `LOW` ($<15$ conversions), `MEDIUM` ($15\text{--}49$), or `HIGH` ($\ge 50$) so speculative segments are capped.
+- **Two-Agent Adversarial Critic Loop:** Replaced single-pass generation with a structured **Media Buyer Draft $\to$ Guardrail Auditor Critique $\to$ Revised Final Plan** loop (up to 2 revisions), logging `draft_plan`, `auditor_critique`, `revision_count`, and `final_plan` in `logs/{campaign_id}_trace.json`.
+- **Automated Eval CI/CD:** Added [`.github/workflows/evals.yml`](.github/workflows/evals.yml) to regenerate the dataset, run `pytest`, and enforce $\ge 90\%$ deterministic eval pass rate on every `push` and `pull_request` to `main`.
+
 ## System Architecture
 
 ```mermaid
@@ -38,6 +45,8 @@ flowchart LR
 │   └── run_evals.py             # Batch runner across all 30 campaigns
 ├── tests/
 │   └── test_pipeline.py         # Pytest unit & integration tests
+├── .github/
+│   └── workflows/evals.yml      # Automated CI/CD eval gate (>= 90% deterministic pass rate)
 └── requirements.txt
 ```
 
