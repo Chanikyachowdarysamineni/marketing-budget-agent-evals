@@ -174,17 +174,22 @@ def test_bootstrap_and_command_stream_auto_switching() -> None:
     assert bdata["active_campaign_id"].startswith("CAMP_")
     assert "brief" in bdata["active_details"]
 
-    # 1. Explicit ID match
+    # 1. Explicit ID match from fresh New Chat (current_campaign_id=None)
     r1 = client.post(
         "/api/command/stream?provider=fallback",
         headers=UI_HDR,
-        json={"prompt": "Analyze CAMP_007", "current_campaign_id": "CAMP_001"},
+        json={"prompt": "Analyze CAMP_007", "current_campaign_id": None},
     )
     assert r1.status_code == 200
     ev1 = _parse_sse(r1.text)
     assert ev1[0][0] == "campaign_switched"
     assert ev1[0][1]["campaign_id"] == "CAMP_007"
-    assert any(name == "final_plan" for name, _ in ev1)
+    fp1 = next(payload for name, payload in ev1 if name == "final_plan")
+    assert "summary_markdown" in fp1 and "AuraSkin Labs" in fp1["summary_markdown"]
+
+    runs_resp = client.get("/api/runs")
+    assert runs_resp.status_code == 200
+    assert len(runs_resp.json()["runs"]) >= 1
 
     # 2. Mid-conversation semantic switch from CAMP_007 to a SaaS campaign
     r2 = client.post(

@@ -208,6 +208,41 @@ def get_latest_active_campaign() -> str | None:
     return row["campaign_id"] if row else None
 
 
+def list_recent_runs(limit: int = 30) -> list[dict[str, Any]]:
+    """Return recent runs across all campaigns (most recent first)."""
+    init_history_tables()
+    with _connect() as conn:
+        run_rows = conn.execute(
+            """
+            SELECT r.*, b.client_name
+            FROM agent_runs r
+            LEFT JOIN client_briefs b ON b.campaign_id = r.campaign_id
+            ORDER BY r.created_at DESC, r.rowid DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    runs: list[dict[str, Any]] = []
+    for r in run_rows:
+        final_plan = json.loads(r["final_plan_json"])
+        critique = json.loads(r["auditor_critique_json"]) if r["auditor_critique_json"] else None
+        alloc_sum = round(sum(float(a.get("amount", 0.0)) for a in final_plan.get("allocations", [])), 2)
+        runs.append(
+            {
+                "run_id": r["run_id"],
+                "campaign_id": r["campaign_id"],
+                "client_name": r["client_name"] or r["campaign_id"],
+                "triggered_by": r["triggered_by"],
+                "created_at": r["created_at"],
+                "allocated_spend": alloc_sum,
+                "unallocated_budget": float(final_plan.get("unallocated_budget", 0.0)),
+                "auditor_approved": bool(critique.get("approved")) if critique else None,
+            }
+        )
+    return runs
+
+
 def get_run_by_id(run_id: str) -> dict[str, Any] | None:
     """Retrieve a full historical run snapshot by run_id."""
     init_history_tables()

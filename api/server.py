@@ -28,6 +28,7 @@ from api.db_history import (
     get_run_by_id,
     init_history_tables,
     list_campaign_history,
+    list_recent_runs,
     save_agent_run,
     save_chat_message,
 )
@@ -229,6 +230,32 @@ async def run_campaign_stream(
                 critique_dict = trajectory.auditor_critique.model_dump() if trajectory.auditor_critique else None
                 trace_list = [tc.model_dump() for tc in trajectory.tool_calls]
 
+                sim = _simulate_plan_dict(campaign_id, final_dict)
+                brief_info = get_client_brief(campaign_id)
+                alloc_sum = sum(float(a.amount) for a in trajectory.final_plan.allocations)
+                reserve_amt = float(trajectory.final_plan.unallocated_budget)
+                summary_lines = [
+                    f"**{brief_info['client_name']} (`{campaign_id}`)** — Allocated **${alloc_sum:,.2f}** across **{len(trajectory.final_plan.allocations)}** ad segment(s) and held **${reserve_amt:,.2f}** in reserve."
+                ]
+                if sim.get("projected_blended_primary_kpi") is not None:
+                    summary_lines.append(
+                        f"- Projected `{brief_info['primary_kpi']}`: **${sim['projected_blended_primary_kpi']}** "
+                        f"(target `<= ${brief_info['primary_target']}`), blended `{brief_info['guardrail_metric']}`: "
+                        f"**{sim['projected_blended_guardrail_rate']:.2%}** (cap `<= {brief_info['guardrail_limit']:.2%}`)."
+                    )
+                if trajectory.final_plan.unallocated_reason:
+                    summary_lines.append(f"- **Why:** {trajectory.final_plan.unallocated_reason}")
+                if trajectory.final_plan.creative_recommendations:
+                    top_rec = trajectory.final_plan.creative_recommendations[0]
+                    summary_lines.append(
+                        f"- **Creative suggestion (`{top_rec.target_ad_id}`):** {top_rec.proposed_change}"
+                    )
+                if trajectory.final_plan.plan_change_triggers:
+                    summary_lines.append(
+                        f"- **Next trigger:** {trajectory.final_plan.plan_change_triggers[0]}"
+                    )
+                summary_markdown = "\n".join(summary_lines)
+
                 run_meta = save_agent_run(
                     campaign_id=campaign_id,
                     triggered_by=auth["triggered_by"],
@@ -239,16 +266,14 @@ async def run_campaign_stream(
                 )
                 if user_prompt:
                     save_chat_message(campaign_id, "user", user_prompt, run_id=run_meta["run_id"])
-                    alloc_sum = sum(float(a.amount) for a in trajectory.final_plan.allocations)
                     save_chat_message(
                         campaign_id,
                         "assistant",
-                        f"Completed run {run_meta['run_id'][:8]}: allocated ${alloc_sum:,.2f}, reserve ${trajectory.final_plan.unallocated_budget:,.2f}.",
+                        summary_markdown,
                         run_id=run_meta["run_id"],
                         updated_allocation=final_dict,
                     )
 
-                sim = _simulate_plan_dict(campaign_id, final_dict)
                 scenario_meta = (_read_json(SCENARIOS_PATH) or {}).get(campaign_id, {})
                 det = run_deterministic_graders(trajectory, scenario_meta=scenario_meta)
                 judge_prov = "fallback" if trajectory.provider == "deterministic_fallback" else provider
@@ -270,6 +295,7 @@ async def run_campaign_stream(
                             "run_id": run_meta["run_id"],
                             "triggered_by": run_meta["triggered_by"],
                             "created_at": run_meta["created_at"],
+                            "summary_markdown": summary_markdown,
                             "final_plan": final_dict,
                             "simulation": sim,
                             "trace": trajectory.model_dump(),
@@ -690,6 +716,12 @@ def campaign_history(campaign_id: str) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return list_campaign_history(campaign_id)
+
+
+@app.get("/api/runs")
+def get_recent_runs() -> dict[str, Any]:
+    _ensure_db()
+    return {"runs": list_recent_runs(limit=30)}
 
 
 @app.get("/api/runs/{run_id}")
